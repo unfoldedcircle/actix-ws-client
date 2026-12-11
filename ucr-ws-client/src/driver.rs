@@ -1626,9 +1626,7 @@ mod tests {
 
         let attempts = attempts.lock().unwrap();
         // A dedicated connector without verification replaces the transport default.
-        // Deprecated for the lack of post-quantum algorithms: of no concern here.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         assert!(attempts[0].options.tls.connector().unwrap().is_some());
     }
 

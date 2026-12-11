@@ -43,13 +43,6 @@ impl WebSocketMessageHandler for RecordingHandler {
     }
 }
 
-/// The crypto provider of the tests. rustls deprecated it for the lack of
-/// post-quantum algorithms, which a test against a local server does not need.
-#[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 /// A `wss://` echo server and the certificate authority that issued its certificate.
 struct TlsServer {
     url: String,
@@ -95,7 +88,7 @@ async fn spawn_tls_echo_server_with(
     server_params.not_after = not_after.into();
     let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
 
-    let provider = Arc::new(ring_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .unwrap()
@@ -150,7 +143,7 @@ async fn spawn_tls_echo_server_with(
 
 /// rustls needs a process-wide crypto provider; a no-op for native-tls.
 fn install_crypto_provider() {
-    let _ = ring_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// No reconnection: a failed connect is final, so the test sees its error.
@@ -280,7 +273,7 @@ async fn ready_made_rustls_connector_is_used() {
     roots
         .add(CertificateDer::from(server.ca_der.clone()))
         .unwrap();
-    let provider = Arc::new(ring_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -320,7 +313,7 @@ fn tls_connector_cannot_be_combined_with_other_tls_options() {
     let connector = TlsConnector::NativeTls(native_tls::TlsConnector::new().unwrap());
     #[cfg(not(feature = "native-tls"))]
     let connector = {
-        let provider = Arc::new(ring_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         TlsConnector::Rustls(Arc::new(
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
