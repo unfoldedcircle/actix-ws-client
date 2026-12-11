@@ -83,7 +83,7 @@ jobs:
           rustup toolchain install "$TOOLCHAIN_VERSION" --profile minimal --target aarch64-linux-android
           rustup default "$TOOLCHAIN_VERSION"
 
-      # The library only: dev-dependencies may need a newer compiler.
+      # The libraries only: dev-dependencies may need a newer compiler.
       - name: Build with the minimum supported Rust version
         run: |
           cargo +"$MSRV_VERSION" check --lib

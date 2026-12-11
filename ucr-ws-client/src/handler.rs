@@ -27,9 +27,9 @@ pub enum DisconnectReason {
         /// The close reason; empty if the server gave none.
         reason: String,
     },
-    /// The client closed the connection: [`crate::Disconnect`], [`crate::Close`] or
-    /// [`crate::Reconnect`] message, the corresponding [`HandlerAction`], or the
-    /// actor stopped.
+    /// The client closed the connection: [`crate::WsClient::disconnect`], [`crate::WsClient::close`] or
+    /// [`crate::WsClient::reconnect`] request, the corresponding [`HandlerAction`], or the
+    /// client stopped.
     ClosedLocally,
     /// The server stopped answering keep-alive pings.
     KeepAliveTimeout,
@@ -46,7 +46,7 @@ pub enum DisconnectReason {
     StreamEnded,
 }
 
-/// An action returned from a handler callback, executed by the client actor right
+/// An action returned from a handler callback, executed by the client right
 /// after the callback returns (same invocation — effectively synchronous).
 ///
 /// This is how a handler sends outbound frames (e.g. an authentication reply) or
@@ -59,25 +59,25 @@ pub enum HandlerAction {
     /// Send a binary frame.
     SendBinary(Bytes),
     /// Gracefully close the connection and stop reconnecting — same semantics as the
-    /// [`crate::Disconnect`] message. Use for fatal conditions (e.g. authentication
+    /// [`crate::WsClient::disconnect`] request. Use for fatal conditions (e.g. authentication
     /// failure) where retrying would be pointless.
     Disconnect,
     /// Like [`HandlerAction::Disconnect`], with a specific close status code and
     /// reason in the close frame, optionally followed by a reconnect according to the
-    /// reconnect policy — same semantics as the [`crate::Close`] message.
+    /// reconnect policy — same semantics as the [`crate::WsClient::close`] request.
     /// An invalid code or a too long reason is logged and replaced by a normal
     /// close (1000).
     Close {
-        /// The close status code, see [`crate::Close`].
+        /// The close status code, see [`crate::WsClient::close`].
         code: u16,
-        /// The close reason, see [`crate::Close`].
+        /// The close reason, see [`crate::WsClient::close`].
         reason: String,
         /// Reconnect according to the reconnect policy after closing instead of
-        /// stopping, see [`crate::Close::with_reconnect`].
+        /// stopping, see [`crate::WsClient::close_and_reconnect`].
         reconnect: bool,
     },
     /// Gracefully close the connection and reconnect according to the reconnect
-    /// policy — same semantics as the [`crate::Reconnect`] message. Use to recover
+    /// policy — same semantics as the [`crate::WsClient::reconnect`] request. Use to recover
     /// from a broken session with a fresh connection.
     Reconnect,
 }
@@ -164,8 +164,8 @@ pub trait WebSocketMessageHandler: Send + Unpin + 'static {
     /// Called when the configured maximum number of reconnection attempts
     /// ([`crate::WebSocketConfig`] `max_reconnect_attempts`) has been reached.
     ///
-    /// The client stops reconnecting; a new [`crate::Connect`] or [`crate::Reconnect`]
-    /// message, or a returned [`HandlerAction::Reconnect`], starts a fresh attempt
+    /// The client stops reconnecting; a new [`crate::WsClient::connect`] or [`crate::WsClient::reconnect`]
+    /// request, or a returned [`HandlerAction::Reconnect`], starts a fresh attempt
     /// sequence.
     ///
     /// The default implementation does nothing.

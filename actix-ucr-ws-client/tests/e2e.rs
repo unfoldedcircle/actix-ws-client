@@ -6,9 +6,9 @@
 //! unit tests inside the crate.
 
 use actix::prelude::*;
-use actix_ws_client::{
+use actix_ucr_ws_client::{
     Close, Connect, Disconnect, DisconnectReason, Error, GenericWebSocketClient, HandlerAction,
-    IsConnected, SendBinary, SendText, Stop, WebSocketConfig, WebSocketMessageHandler,
+    IsConnected, Reconnect, SendBinary, SendText, Stop, WebSocketConfig, WebSocketMessageHandler,
 };
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -667,4 +667,139 @@ async fn connection_dropped_by_the_server_is_reported_as_stream_ended() {
     let log = handler.log.lock().unwrap();
     assert!(log.contains(&"closed:StreamEnded".to_string()), "{log:?}");
     assert!(!log.iter().any(|e| e.starts_with("error:")), "{log:?}");
+}
+
+// ----------------------------------------------------------------------------
+// The actor around the client
+// ----------------------------------------------------------------------------
+
+#[actix_rt::test]
+async fn recipient_keeps_the_client_running() {
+    let url = spawn_echo_server().await;
+    let handler = RecordingHandler::default();
+    let client = start_client(&url, handler.clone());
+    client.send(Connect).await.unwrap().unwrap();
+
+    // A recipient is an address, too.
+    let recipient = client.clone().recipient::<SendText>();
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    recipient
+        .send(SendText::new("still here"))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_until(|| handler.contains("text:still here"), "text echo").await;
+    assert_eq!(handler.count("disconnected"), 0);
+
+    drop(recipient);
+    wait_until(|| handler.contains("disconnected"), "client stopped").await;
+}
+
+#[actix_rt::test]
+async fn dropping_the_last_address_stops_a_reconnecting_client() {
+    // Nothing listens on this port.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let handler = RecordingHandler::default();
+    let config = WebSocketConfig::builder()
+        .initial_backoff(Duration::from_millis(20))
+        .max_backoff(Duration::from_millis(20))
+        .build()
+        .unwrap();
+    let client = GenericWebSocketClient::new("e2e", url.as_str(), config, handler.clone())
+        .unwrap()
+        .start();
+    assert!(client.send(Connect).await.unwrap().is_err());
+
+    drop(client);
+
+    // The client owns the second reference to the handler's log.
+    wait_until(|| Arc::strong_count(&handler.log) == 1, "client stopped").await;
+}
+
+#[actix_rt::test]
+async fn messages_are_executed_in_the_order_of_the_mailbox() {
+    let (url, observed) = spawn_observing_server().await;
+    let client = start_client(&url, RecordingHandler::default());
+    client.send(Connect).await.unwrap().unwrap();
+
+    // Queued without waiting for any of them.
+    client.do_send(SendText::new("first"));
+    client.do_send(SendText::new("second"));
+    client.do_send(Disconnect);
+    assert!(!client.send(IsConnected).await.unwrap());
+
+    wait_until(
+        || observed.lock().unwrap().iter().any(|e| e == "end"),
+        "server finished",
+    )
+    .await;
+    // Messages sent before a disconnect are still written, in order.
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.len(), 4, "{observed:?}");
+    assert!(observed[0].contains("first"), "{observed:?}");
+    assert!(observed[1].contains("second"), "{observed:?}");
+    assert_eq!(observed[2..], ["close:1000", "end"]);
+}
+
+#[actix_rt::test]
+async fn url_provider_and_reconnect_message_reach_the_client() {
+    let url = spawn_echo_server().await;
+    let handler = RecordingHandler::default();
+    let config = WebSocketConfig::builder().build().unwrap();
+    let asked = Arc::new(Mutex::new(0));
+    let counter = asked.clone();
+    // The original URL is never used: the provider names the server.
+    let client = GenericWebSocketClient::new("e2e", "ws://127.0.0.1:1", config, handler.clone())
+        .unwrap()
+        .with_url_provider(move || {
+            *counter.lock().unwrap() += 1;
+            Some(url.clone())
+        })
+        .start();
+    client.send(Connect).await.unwrap().unwrap();
+
+    client.send(Reconnect).await.unwrap();
+    wait_until(|| handler.count("connected") == 2, "second connection").await;
+
+    assert_eq!(*asked.lock().unwrap(), 2);
+    assert_eq!(handler.count("disconnected"), 1);
+    client.send(Stop).await.unwrap();
+}
+
+#[actix_rt::test]
+async fn close_with_reconnect_connects_again() {
+    let (url, received) = spawn_closing_server().await;
+    let handler = RecordingHandler::default();
+    let config = WebSocketConfig::builder()
+        .initial_backoff(Duration::from_millis(20))
+        .build()
+        .unwrap();
+    let client = GenericWebSocketClient::new("e2e", url.as_str(), config, handler.clone())
+        .unwrap()
+        .start();
+    client.send(Connect).await.unwrap().unwrap();
+
+    // An invalid status is rejected, the connection stays open.
+    let result = client.send(Close::new(1006, "")).await.unwrap();
+    assert!(matches!(result, Err(Error::InvalidRequest(_))));
+
+    client
+        .send(Close::new(4100, "broken session").with_reconnect())
+        .await
+        .unwrap()
+        .unwrap();
+
+    wait_until(|| handler.count("connected") >= 2, "reconnected").await;
+    assert!(
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "4100:broken session")
+    );
+    client.send(Stop).await.unwrap();
 }

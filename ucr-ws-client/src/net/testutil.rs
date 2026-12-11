@@ -1,5 +1,6 @@
-//! Shared test doubles for the actor layer: in-memory sink/stream and a scripted
-//! [`Transport`] so tests drive the client deterministically without TCP.
+//! Shared test doubles for the driver and the connection task: in-memory sink/stream
+//! and a scripted [`Transport`] so tests drive the client deterministically without
+//! TCP.
 
 use super::transport::{BoxSink, BoxStream, ConnectFuture, ConnectOptions, Transport};
 use crate::Error;

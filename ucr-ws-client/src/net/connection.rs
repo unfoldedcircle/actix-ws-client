@@ -1,14 +1,13 @@
 //! Per-connection task.
 //!
 //! One detached task owns both halves of an established connection for its entire
-//! lifetime and talks to the actor over channels only — it holds no address of the
-//! actor:
+//! lifetime and talks to the driver over channels only:
 //!
-//! - The actor pushes outbound messages into the write queue; the task reports
+//! - The driver pushes outbound messages into the write queue; the task reports
 //!   received frames and failures as [`ConnectionEvent`]s. The event channel is
 //!   bounded: a slow handler slows down reading instead of growing a queue.
-//! - The actor ends the connection with a [`Teardown`] mode. The task then finishes
-//!   on its own, in the background, while the actor moves on:
+//! - The driver ends the connection with a [`Teardown`] mode. The task then finishes
+//!   on its own, in the background, while the driver moves on:
 //!   - [`Teardown::Abort`] drops the connection at once.
 //!   - [`Teardown::Close`] writes the queue (the close frame is its last entry) and
 //!     keeps reading until the server answered and closed the connection.
@@ -20,13 +19,13 @@
 //!   completion channels are dropped with the queue.
 //!
 //! Because the task is detached, a connection can finish its close handshake after
-//! the actor stopped.
+//! the driver stopped.
 
 use crate::Error;
-use crate::actor::reader::{ReaderEvent, run_reader};
-use crate::actor::transport::{BoxSink, BoxStream};
-use crate::actor::writer::{WriteItem, run_writer};
 use crate::core::effect::Teardown;
+use crate::net::reader::{ReaderEvent, run_reader};
+use crate::net::transport::{BoxSink, BoxStream};
+use crate::net::writer::{WriteItem, run_writer};
 use bytes::Bytes;
 use log::debug;
 use std::pin::Pin;
@@ -36,10 +35,10 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-/// Number of events the connection task may have waiting for the actor.
+/// Number of events the connection task may have waiting for the driver.
 const EVENT_QUEUE: usize = 32;
 
-/// What the connection task reports to the actor.
+/// What the connection task reports to the driver.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ConnectionEvent {
     /// A frame was received, or the read side ended.
@@ -57,7 +56,7 @@ pub(crate) struct Timeouts {
     pub write: Option<Duration>,
 }
 
-/// The actor's side of a running connection task.
+/// The driver's side of a running connection task.
 pub(crate) struct ConnectionHandle {
     writes: mpsc::UnboundedSender<WriteItem>,
     // Keep-alive pings: written before the messages waiting in `writes`.
@@ -85,7 +84,7 @@ impl ConnectionHandle {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = watch::channel(());
         let queued = Arc::new(AtomicUsize::new(0));
-        actix::spawn(run_connection(ConnectionTask {
+        tokio::spawn(run_connection(ConnectionTask {
             id: id.to_owned(),
             sink,
             stream,
@@ -171,7 +170,7 @@ struct ConnectionTask {
     _closed: watch::Sender<()>,
 }
 
-/// Runs a connection until the actor ends it, then finishes it as requested.
+/// Runs a connection until the driver ends it, then finishes it as requested.
 async fn run_connection(task: ConnectionTask) {
     let ConnectionTask {
         id,
@@ -193,16 +192,16 @@ async fn run_connection(task: ConnectionTask) {
         }
     }));
     let mut reader = Some(Box::pin(run_reader(stream, async move |event| {
-        // Fails once the actor stopped listening: the frame is discarded then.
+        // Fails once the driver stopped listening: the frame is discarded then.
         let _ = events.send(ConnectionEvent::Read(event)).await;
     })));
 
-    // Connected: write and read until the actor ends the connection. Both parts run
+    // Connected: write and read until the driver ends the connection. Both parts run
     // in this one task, so they are polled in random order: none of them can starve
     // the other, or delay the teardown for long.
     let mode = loop {
         tokio::select! {
-            // A dropped handle means the actor is gone without a teardown.
+            // A dropped handle means the driver is gone without a teardown.
             mode = &mut shutdown => break mode.unwrap_or(Teardown::Abort),
             () = run(&mut writer) => writer = None,
             () = run(&mut reader) => reader = None,
@@ -227,7 +226,7 @@ async fn run_connection(task: ConnectionTask) {
     }
 
     // Closing: keep reading until the server closed the connection. Received frames
-    // are discarded, as the actor does not listen anymore.
+    // are discarded, as the driver does not listen anymore.
     let close_timeout = timeouts.close;
     let deadline = tokio::time::sleep(close_timeout);
     tokio::pin!(deadline);
@@ -254,10 +253,10 @@ async fn run<F: Future<Output = ()>>(part: &mut Option<Pin<Box<F>>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::testutil::{
+    use crate::core::event::Frame;
+    use crate::net::testutil::{
         blocked_sink, mock_sink, scripted_stream, track_sink, track_stream,
     };
-    use crate::core::event::Frame;
     use std::sync::atomic::Ordering::SeqCst;
 
     const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -283,7 +282,7 @@ mod tests {
         }
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn writes_messages_and_reports_received_frames() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -303,7 +302,7 @@ mod tests {
             ))))
         );
 
-        // The server drops the connection: reported, but the task waits for the actor.
+        // The server drops the connection: reported, but the task waits for the driver.
         drop(script);
         assert_eq!(
             events.recv().await,
@@ -313,7 +312,7 @@ mod tests {
         handle.shut_down(Teardown::Abort).wait().await;
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_failure_is_reported() {
         let (sink, _sent) = mock_sink(0);
         let (_script, stream) = scripted_stream();
@@ -330,7 +329,7 @@ mod tests {
 
     /// A failed write empties the queue: its length must not stay at the old value
     /// and make the queue look full.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_failure_empties_the_queue() {
         let (sink, _sent) = mock_sink(0);
         let (_script, stream) = scripted_stream();
@@ -350,7 +349,7 @@ mod tests {
         assert_eq!(handle.queue_len(), 0);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_timeout_is_reported_as_a_failed_write() {
         tokio::time::pause();
         let (_script, stream) = scripted_stream();
@@ -371,7 +370,7 @@ mod tests {
         );
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn abort_drops_a_stalled_connection_and_fails_its_messages() {
         let (sink, sink_dropped) = track_sink(blocked_sink());
         let (_script, stream) = scripted_stream();
@@ -386,14 +385,14 @@ mod tests {
 
         handle.shut_down(Teardown::Abort).wait().await;
 
-        // Dropped completion channels: the actor reports `NotConnected`.
+        // Dropped completion channels: the driver reports `NotConnected`.
         assert!(in_flight_result.await.is_err());
         assert!(queued_result.await.is_err());
         assert!(sink_dropped.load(SeqCst));
         assert!(stream_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn dropped_handle_aborts_the_connection() {
         let (sink, sink_dropped) = track_sink(blocked_sink());
         let (_script, stream) = scripted_stream();
@@ -406,7 +405,7 @@ mod tests {
         assert!(sink_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn close_writes_the_queue_and_waits_for_the_server() {
         tokio::time::pause();
         let (sink, sent) = mock_sink(usize::MAX);
@@ -439,7 +438,7 @@ mod tests {
         assert!(stream_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn close_gives_up_after_the_close_timeout() {
         tokio::time::pause();
         let (sink, sink_dropped) = track_sink(blocked_sink());
@@ -460,7 +459,7 @@ mod tests {
         assert!(sink_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn close_with_a_zero_timeout_still_writes_the_close_frame() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -480,7 +479,7 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), vec![Message::Close(None)]);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn peer_close_stops_writing_and_waits_for_the_server() {
         tokio::time::pause();
         let (sink, sink_dropped) = track_sink(blocked_sink());
@@ -501,7 +500,7 @@ mod tests {
         assert!(sink_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn teardown_after_the_server_closed_ends_at_once() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();

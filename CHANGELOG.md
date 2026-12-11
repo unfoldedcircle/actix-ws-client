@@ -1,4 +1,4 @@
-# actix-ws-client Changelog
+# ucr-ws-client Changelog
 
 All notable changes to this project will be documented in this file.
 
@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 _Changes in the next release_
+
+### Added
+- `ucr-ws-client` crate: the WebSocket client without Actix, for async applications on Tokio. A `WsClient` handle
+  makes the requests (`connect()`, `send_text()`, `disconnect()`, `close()`, `reconnect()`, `stop()`, ...); the client
+  reports to a `WsEvents` stream of `WsEvent`s (`spawn_events()`) or calls a `WebSocketMessageHandler` (`spawn()`).
+  `build()` returns the task of the client as a future, to run it with a spawner of your choice.
+- `Error::Stopped`: the answer of a client that stopped.
+
+### Changed
+- **Breaking:** the `actix-ws-client` crate is renamed to `actix-ucr-ws-client`. Its API is unchanged: rename the
+  dependency and replace `actix_ws_client` with `actix_ucr_ws_client` in the code.
+- The actor is a thin wrapper around a `ucr-ws-client` client, which runs as a task of its own. The handler is still
+  called on the thread of the actor.
+- **Breaking:** the reply of `IsConnected` is a `ResponseFuture<bool>` instead of a `bool`. Nothing changes for
+  `addr.send(IsConnected).await`.
 
 ---
 

@@ -57,7 +57,7 @@ def check_version_match(version):
         in_package = False
         for line in f:
             line = line.strip()
-            if line == "[package]":
+            if line == "[workspace.package]":
                 in_package = True
             elif line.startswith("[") and line.endswith("]"):
                 in_package = False
@@ -69,7 +69,7 @@ def check_version_match(version):
                     break
 
     if not cargo_version:
-        print(f"Error: Could not find version in [package] section of {cargo_toml_path}")
+        print(f"Error: Could not find version in [workspace.package] section of {cargo_toml_path}")
         sys.exit(1)
 
     if cargo_version != version:

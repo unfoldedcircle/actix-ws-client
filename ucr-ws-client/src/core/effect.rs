@@ -46,7 +46,7 @@ pub(crate) enum Teardown {
     PeerClosed,
 }
 
-/// An instruction from the core to the I/O adapter (the actor).
+/// An instruction from the core to the I/O adapter (the driver).
 ///
 /// The core decides *what* should happen; the adapter executes it. Effects never carry
 /// I/O resources — the adapter owns those, keyed by generation.
@@ -99,7 +99,7 @@ pub(crate) enum Effect {
     StopKeepAlive,
     /// Invoke a user callback.
     Emit(Callback),
-    /// Resolve the pending [`crate::Connect`] requests, if any.
+    /// Resolve the pending [`crate::WsClient::connect`] requests, if any.
     CompleteConnect {
         /// Result to deliver to the caller.
         result: Result<(), Error>,

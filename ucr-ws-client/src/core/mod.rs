@@ -16,7 +16,7 @@
 //! per-connection tasks and timers are tagged with it, and every event they produce
 //! carries it back. The core ignores events from any generation but the current one,
 //! so a late completion, frame or timer tick from a dead connection is dropped by
-//! construction — the bug class of "stale resource re-entering the actor" cannot
+//! construction — the bug class of "stale resource re-entering the driver" cannot
 //! occur.
 //!
 //! [sans-IO]: https://sans-io.readthedocs.io/

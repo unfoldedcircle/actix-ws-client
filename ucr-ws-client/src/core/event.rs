@@ -39,12 +39,12 @@ pub(crate) struct CloseInfo {
 /// what makes stale writers, readers and timers harmless by construction.
 #[derive(Debug)]
 pub(crate) enum Event {
-    /// The user requested a connection ([`crate::Connect`] message or `connect_on_start`).
+    /// The user requested a connection ([`crate::WsClient::connect`] request or `connect_on_start`).
     ConnectRequested,
-    /// The user requested a graceful disconnect ([`crate::Disconnect`] message).
+    /// The user requested a graceful disconnect ([`crate::WsClient::disconnect`] request).
     DisconnectRequested,
     /// The user requested a graceful disconnect with a specific close code and reason
-    /// ([`crate::Close`] message or [`crate::HandlerAction::Close`]).
+    /// ([`crate::WsClient::close`] request or [`crate::HandlerAction::Close`]).
     CloseRequested {
         /// Status code and reason to send in the close frame.
         close: CloseInfo,
@@ -52,7 +52,7 @@ pub(crate) enum Event {
         reconnect: bool,
     },
     /// The user requested to drop the current connection and establish a new one
-    /// ([`crate::Reconnect`] message or [`crate::HandlerAction::Reconnect`]).
+    /// ([`crate::WsClient::reconnect`] request or [`crate::HandlerAction::Reconnect`]).
     ReconnectRequested,
     /// The connect task finished successfully.
     ConnectSucceeded {

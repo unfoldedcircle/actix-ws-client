@@ -1,15 +1,15 @@
-//! Echo client example.
+//! Echo client example with the Actix actor.
 //!
 //! Start any WebSocket echo server, e.g. `websocat -s 8080`, then:
 //!
 //! ```sh
-//! cargo run --example echo_client
+//! cargo run -p actix-ucr-ws-client --example echo_client
 //! # or with a custom endpoint and debug logging:
-//! WS_URL=wss://echo.websocket.org RUST_LOG=debug cargo run --example echo_client
+//! WS_URL=wss://echo.websocket.org RUST_LOG=debug cargo run -p actix-ucr-ws-client --example echo_client
 //! ```
 
 use actix::prelude::*;
-use actix_ws_client::{
+use actix_ucr_ws_client::{
     Connect, Disconnect, Error, GenericWebSocketClient, HandlerAction, SendBinary, SendText,
     WebSocketConfig, WebSocketMessageHandler,
 };
