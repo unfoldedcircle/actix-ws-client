@@ -1,108 +1,73 @@
-//! Actix adapter around the pure [`crate::core::Machine`].
+//! Tokio driver around the pure [`crate::core::Machine`].
 //!
-//! The adapter performs the I/O the core asks for — connect attempts, connection
-//! tasks, timers, user callbacks — and translates real-world happenings back into core
-//! [`Event`]s. It contains **no branching policy**: every decision lives in the core,
-//! every `Handler` here is "wrap as event → `dispatch` → execute effects".
-
-pub(crate) mod connection;
-pub(crate) mod reader;
-pub(crate) mod tcp;
-#[cfg(test)]
-pub(crate) mod testutil;
-pub(crate) mod transport;
-pub(crate) mod writer;
+//! The driver is one task performing the I/O the core asks for — connect attempts,
+//! connection tasks, timers, user callbacks — and translating real-world happenings
+//! back into core [`Event`]s. It contains **no branching policy**: every decision lives
+//! in the core, every input here is "wrap as event → `dispatch` → execute effects".
 
 use crate::config::WebSocketConfig;
 use crate::core::effect::{Callback, Effect, Teardown};
 use crate::core::event::{CloseInfo, Event, Frame};
 use crate::core::{CoreConfig, Machine};
 use crate::error::Error;
+use crate::events::Outbox;
 use crate::handler::{HandlerAction, TraceDirection, WebSocketMessageHandler};
-use crate::message::{
-    Close, Connect, Disconnect, IsConnected, Reconnect, SendBinary, SendText, Stop,
+use crate::net::connection::{Closed, ConnectionEvent, ConnectionHandle, Timeouts};
+use crate::net::reader::ReaderEvent;
+use crate::net::transport::{
+    BoxSink, BoxStream, ConnectFuture, ConnectOptions, Transport, copy_headers, message_from_frame,
+    validate_close, validate_request,
 };
+use crate::net::writer::WriteItem;
 use crate::redact::{self, ActionLog, EffectLog};
 use crate::tls::TlsContext;
-use actix::fut::{ActorFutureExt, ActorStreamExt, wrap_future, wrap_stream};
-use actix::prelude::*;
-use connection::{Closed, ConnectionEvent, ConnectionHandle, Timeouts};
 use log::{debug, info, trace, warn};
-use reader::ReaderEvent;
 use std::pin::Pin;
-use std::task::{self, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Interval, Sleep};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as WsProtocolConfig;
-use transport::{
-    BoxSink, BoxStream, ConnectOptions, Transport, TungsteniteTransport, copy_headers,
-    message_from_frame, validate_close, validate_request,
-};
-use writer::WriteItem;
 
-/// Per-attempt URL provider, see [`GenericWebSocketClient::with_url_provider`].
-type UrlProvider = Box<dyn FnMut() -> Option<String> + Send>;
+/// Per-attempt URL provider, see [`crate::WsClientBuilder::url_provider`].
+pub(crate) type UrlProvider = Box<dyn FnMut() -> Option<String> + Send>;
 
-/// Stops the actor once its last address is dropped.
-///
-/// actix keeps an actor running for as long as its context has work to do — here the
-/// events of a connection, a connection attempt, the keep-alive and reconnect timers.
-/// Without this watch a client would stay connected, or keep reconnecting, with nobody
-/// left to talk to it or to stop it.
-///
-/// The watch needs no waker of its own: actix wakes the actor when its last address is
-/// dropped, and polls every future of the context whenever the actor is polled.
-struct AddressWatch;
-
-impl<H: WebSocketMessageHandler> ActorFuture<GenericWebSocketClient<H>> for AddressWatch {
-    type Output = ();
-
-    fn poll(
-        self: Pin<&mut Self>,
-        actor: &mut GenericWebSocketClient<H>,
-        ctx: &mut Context<GenericWebSocketClient<H>>,
-        _task: &mut task::Context<'_>,
-    ) -> Poll<Self::Output> {
-        if ctx.connected() {
-            return Poll::Pending;
-        }
-        debug!("[{}] Last address dropped: stopping", actor.id);
-        // `stopped` closes the connection.
-        ctx.stop();
-        Poll::Ready(())
-    }
+/// What a [`crate::WsClient`] asks its driver to do.
+pub(crate) enum Command {
+    /// Resolved with the result of the connection attempt.
+    Connect(oneshot::Sender<Result<(), Error>>),
+    /// Resolved once the message is written to the socket.
+    Send(Message, oneshot::Sender<Result<(), Error>>),
+    /// Answered with the connections that are closing.
+    Disconnect(oneshot::Sender<Vec<Closed>>),
+    /// Like `Disconnect`, with a validated close status.
+    Close {
+        close: CloseInfo,
+        reconnect: bool,
+        reply: oneshot::Sender<Vec<Closed>>,
+    },
+    Reconnect,
+    /// Like `Disconnect`, and ends the driver.
+    Stop(oneshot::Sender<Vec<Closed>>),
+    IsConnected(oneshot::Sender<bool>),
 }
 
-/// The established connection: its task and the actor future receiving its events.
+/// The established connection: its task and the events it reports.
 struct Connection {
+    generation: u64,
     task: ConnectionHandle,
-    events: SpawnHandle,
+    // `None` once the task reported its last event.
+    events: Option<mpsc::Receiver<ConnectionEvent>>,
 }
 
-// ============================================================================
-// GENERIC WEBSOCKET CLIENT ACTOR
-// ============================================================================
-
-/// A generic WebSocket client actor.
+/// The task of a WebSocket client: owns the state machine, the handler and the
+/// resources of the connection.
 ///
-/// This actor manages a WebSocket connection, handles reconnection with jittered
-/// exponential backoff and keep-alive pings, and forwards received messages to a
-/// provided [`WebSocketMessageHandler`].
-///
-/// All connection policy lives in a pure, synchronous state machine; this actor only
+/// All connection policy lives in a pure, synchronous state machine; the driver only
 /// executes its effects.
-///
-/// # Lifecycle
-///
-/// The address returned by `start()` is the handle of the client. The client runs for
-/// as long as an address (or a recipient) of it exists — keep it also for a client
-/// that only receives. When the last address is dropped, the client closes its
-/// connection gracefully and stops, as it does on a [`Stop`] message. Weak addresses
-/// do not keep a client running.
-pub struct GenericWebSocketClient<H>
+pub(crate) struct Driver<H>
 where
     H: WebSocketMessageHandler,
 {
@@ -112,20 +77,25 @@ where
     handler: H,
     machine: Machine,
     transport: Box<dyn Transport>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    // Event stream of a client without a handler of its own.
+    outbox: Option<Outbox>,
+    // Set once the driver ends: it only closes its connection then.
+    stopping: bool,
 
-    // Per-connection resources, created and destroyed by effects. The active
-    // connection generation is tracked by the machine.
+    // Per-connection resources, created and destroyed by effects, each tagged with
+    // the generation it belongs to.
     connection: Option<Connection>,
-    connect_handle: Option<SpawnHandle>,
-    keepalive_handle: Option<SpawnHandle>,
-    reconnect_handle: Option<SpawnHandle>,
+    connect: Option<(u64, ConnectFuture)>,
+    keepalive: Option<(u64, Interval)>,
+    reconnect: Option<(u64, Pin<Box<Sleep>>)>,
     // Connections that were torn down and may still be closing in the background.
     closing: Vec<Closed>,
 
     // Transport halves stashed between connect completion and the
     // StartConnectionTask effect consuming them.
     pending_transport: Option<(BoxSink, BoxStream)>,
-    // Reply channels of the `Connect` requests waiting for the running attempt.
+    // Reply channels of the connect requests waiting for the running attempt.
     pending_connects: Vec<oneshot::Sender<Result<(), Error>>>,
     // Optional per-attempt URL refresh hook.
     url_provider: Option<UrlProvider>,
@@ -135,83 +105,141 @@ where
     last_msg_send_time: Option<Instant>,
 }
 
-impl<H> GenericWebSocketClient<H>
+/// Everything a [`Driver`] is created from.
+pub(crate) struct DriverParts<H> {
+    pub id: String,
+    pub request: WsRequest,
+    pub config: WebSocketConfig,
+    pub handler: H,
+    pub transport: Box<dyn Transport>,
+    pub commands: mpsc::UnboundedReceiver<Command>,
+    pub outbox: Option<Outbox>,
+    pub url_provider: Option<UrlProvider>,
+}
+
+impl<H> Driver<H>
 where
     H: WebSocketMessageHandler,
 {
-    /// Creates a new `GenericWebSocketClient` actor.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - A unique identifier for this client (used in logging).
-    /// * `request` - The WebSocket URL or request to connect to.
-    /// * `config` - Connection, reconnection and keep-alive configuration.
-    /// * `handler` - An implementation of [`WebSocketMessageHandler`] to handle received messages.
-    ///
-    /// # Errors
-    ///
-    /// Fails with [`Error::InvalidRequest`] if the request cannot be connected: it is
-    /// not a valid request, its URL scheme is not `ws` or `wss`, it has no host, or it
-    /// is a `wss` URL and the crate is built without a TLS backend.
-    pub fn new<R, S>(id: S, request: R, config: WebSocketConfig, handler: H) -> Result<Self, Error>
-    where
-        R: IntoClientRequest + Unpin,
-        S: Into<String>,
-    {
-        Self::with_transport(id, request, config, handler, Box::new(TungsteniteTransport))
-    }
-
-    /// Creates a client with an injected [`Transport`] (used by tests).
-    pub(crate) fn with_transport<R, S>(
-        id: S,
-        request: R,
-        config: WebSocketConfig,
-        handler: H,
-        transport: Box<dyn Transport>,
-    ) -> Result<Self, Error>
-    where
-        R: IntoClientRequest + Unpin,
-        S: Into<String>,
-    {
-        let request = request
-            .into_client_request()
-            .map_err(|e| Error::InvalidRequest(e.to_string()))?;
-        validate_request(&request)?;
-        Ok(Self {
-            request,
-            id: id.into(),
-            machine: Machine::new(CoreConfig::from(&config)),
-            tls: TlsContext::new(&config),
-            config,
-            handler,
-            transport,
+    /// Creates the driver of a client.
+    pub(crate) fn new(parts: DriverParts<H>) -> Self {
+        Self {
+            id: parts.id,
+            request: parts.request,
+            machine: Machine::new(CoreConfig::from(&parts.config)),
+            tls: TlsContext::new(&parts.config),
+            config: parts.config,
+            handler: parts.handler,
+            transport: parts.transport,
+            commands: parts.commands,
+            outbox: parts.outbox,
+            stopping: false,
             connection: None,
-            connect_handle: None,
-            keepalive_handle: None,
-            reconnect_handle: None,
+            connect: None,
+            keepalive: None,
+            reconnect: None,
             closing: Vec::new(),
             pending_transport: None,
             pending_connects: Vec::new(),
-            url_provider: None,
+            url_provider: parts.url_provider,
             last_msg_send_time: None,
-        })
+        }
     }
 
-    /// Sets a URL provider that is polled once before every connection attempt.
-    ///
-    /// Returning `Some(url)` replaces the request URL for this and subsequent
-    /// attempts (headers of the original request are preserved); `None` keeps the
-    /// current request. An invalid URL fails the attempt with
-    /// [`Error::InvalidRequest`] and follows the normal reconnect policy.
-    ///
-    /// This allows consumers with their own address resolution (DNS/IP caching) to
-    /// refresh the target between attempts.
-    pub fn with_url_provider<F>(mut self, provider: F) -> Self
-    where
-        F: FnMut() -> Option<String> + Send + 'static,
-    {
-        self.url_provider = Some(Box::new(provider));
-        self
+    /// Runs the client until it is stopped or its last handle is dropped, then closes
+    /// the connection gracefully: the detached connection task completes the close
+    /// handshake after the driver is gone.
+    pub(crate) async fn run(mut self) {
+        debug!("[{}] WebSocket client started", self.id);
+        if self.config.connect_on_start {
+            debug!("[{}] Auto-connecting on start", self.id);
+            self.dispatch(Event::ConnectRequested);
+        }
+        loop {
+            // Events that do not fit into the event stream: no further frame is read
+            // until its consumer caught up.
+            let backlog = self.outbox.as_ref().is_some_and(Outbox::flush);
+            tokio::select! {
+                command = self.commands.recv() => match command {
+                    Some(Command::Stop(reply)) => {
+                        debug!("[{}] Stop requested", self.id);
+                        self.shut_down();
+                        let _ = reply.send(self.closed());
+                        break;
+                    }
+                    Some(command) => self.on_command(command),
+                    None => {
+                        debug!("[{}] Last handle dropped: stopping", self.id);
+                        self.shut_down();
+                        break;
+                    }
+                },
+                (generation, result) = connect_result(&mut self.connect) => {
+                    self.on_connect_result(generation, result);
+                }
+                (generation, event) = connection_event(&mut self.connection), if !backlog => {
+                    self.on_connection_event(generation, event);
+                }
+                generation = reconnect_timer(&mut self.reconnect) => {
+                    self.reconnect = None;
+                    self.dispatch(Event::ReconnectTimerFired { generation });
+                }
+                generation = keepalive_tick(&mut self.keepalive) => {
+                    self.dispatch(Event::KeepAliveTick { generation });
+                }
+                () = event_stream_ready(&self.outbox), if backlog => {}
+            }
+        }
+        if let Some(outbox) = &self.outbox {
+            outbox.drain().await;
+        }
+        debug!("[{}] WebSocket client stopped", self.id);
+    }
+
+    /// Closes the connection of a client that ends.
+    fn shut_down(&mut self) {
+        self.stopping = true;
+        self.dispatch(Event::DisconnectRequested);
+    }
+
+    /// Executes the request of a client handle.
+    fn on_command(&mut self, command: Command) {
+        match command {
+            Command::Connect(reply) => {
+                // Resolved by the CompleteConnect effect: at once if the client is
+                // connected, else with the result of the connection attempt — the one
+                // this request starts, or the one that is running already.
+                self.pending_connects.push(reply);
+                self.dispatch(Event::ConnectRequested);
+            }
+            Command::Send(msg, reply) => self.send_message(msg, reply),
+            Command::Disconnect(reply) => {
+                debug!("[{}] Explicit disconnect requested", self.id);
+                self.dispatch(Event::DisconnectRequested);
+                let _ = reply.send(self.closed());
+            }
+            Command::Close {
+                close,
+                reconnect,
+                reply,
+            } => {
+                debug!(
+                    "[{}] Explicit disconnect requested (close code {})",
+                    self.id, close.code
+                );
+                self.dispatch(Event::CloseRequested { close, reconnect });
+                let _ = reply.send(self.closed());
+            }
+            Command::Reconnect => {
+                debug!("[{}] Explicit reconnect requested", self.id);
+                self.dispatch(Event::ReconnectRequested);
+            }
+            Command::IsConnected(reply) => {
+                let _ = reply.send(self.machine.is_connected());
+            }
+            // Handled by `run`: it ends the driver.
+            Command::Stop(_) => {}
+        }
     }
 
     // ========================================================================
@@ -219,7 +247,7 @@ where
     // ========================================================================
 
     /// Feeds an event into the core and executes the returned effects.
-    fn dispatch(&mut self, event: Event, ctx: &mut Context<Self>) {
+    fn dispatch(&mut self, event: Event) {
         let effects = self.machine.on_event(event, Instant::now());
         // Handler actions are collected during effect execution and run after the
         // whole batch, so an action cannot re-enter the machine while the current
@@ -231,22 +259,18 @@ where
                 Effect::StartConnect {
                     generation,
                     timeout,
-                } => self.start_connect(generation, timeout, ctx),
-                Effect::StartConnectionTask { generation } => {
-                    self.start_connection(generation, ctx)
-                }
+                } => self.start_connect(generation, timeout),
+                Effect::StartConnectionTask { generation } => self.start_connection(generation),
                 Effect::SendFrame { frame } => self.send_core_frame(frame),
-                Effect::TearDownConnection { generation, mode } => {
-                    self.teardown(generation, mode, ctx)
-                }
+                Effect::TearDownConnection { generation, mode } => self.teardown(generation, mode),
                 Effect::ArmReconnectTimer { generation, delay } => {
-                    self.arm_reconnect_timer(generation, delay, ctx)
+                    self.arm_reconnect_timer(generation, delay)
                 }
                 Effect::StartKeepAlive {
                     generation,
                     interval,
-                } => self.start_keepalive(generation, interval, ctx),
-                Effect::StopKeepAlive => self.stop_keepalive(ctx),
+                } => self.start_keepalive(generation, interval),
+                Effect::StopKeepAlive => self.keepalive = None,
                 Effect::Emit(callback) => pending_actions.extend(self.emit(callback)),
                 Effect::CompleteConnect { result } => {
                     for tx in self.pending_connects.drain(..) {
@@ -262,16 +286,16 @@ where
             self.machine.generation()
         );
         // A stopping client only closes its connection: it must not send or connect.
-        if matches!(ctx.state(), ActorState::Stopping | ActorState::Stopped) {
+        if self.stopping {
             return;
         }
         for action in pending_actions {
-            self.execute_action(action, ctx);
+            self.execute_action(action);
         }
     }
 
     /// Executes a [`HandlerAction`] returned from a handler callback.
-    fn execute_action(&mut self, action: HandlerAction, ctx: &mut Context<Self>) {
+    fn execute_action(&mut self, action: HandlerAction) {
         trace!(
             "[{}] Executing handler action: {}",
             self.id,
@@ -281,7 +305,7 @@ where
             HandlerAction::SendText(text) => self.send_handler_frame(Message::Text(text.into())),
             HandlerAction::SendBinary(data) => self.send_handler_frame(Message::Binary(data)),
             HandlerAction::Disconnect => {
-                self.dispatch(Event::DisconnectRequested, ctx);
+                self.dispatch(Event::DisconnectRequested);
             }
             HandlerAction::Close {
                 code,
@@ -298,10 +322,10 @@ where
                         }
                     }
                 };
-                self.dispatch(Event::CloseRequested { close, reconnect }, ctx);
+                self.dispatch(Event::CloseRequested { close, reconnect });
             }
             HandlerAction::Reconnect => {
-                self.dispatch(Event::ReconnectRequested, ctx);
+                self.dispatch(Event::ReconnectRequested);
             }
         }
     }
@@ -355,23 +379,15 @@ where
         self.config.max_send_queue.is_some_and(|max| queued >= max)
     }
 
-    fn start_connect(&mut self, generation: u64, timeout: Duration, ctx: &mut Context<Self>) {
+    fn start_connect(&mut self, generation: u64, timeout: Duration) {
         // A new attempt supersedes any armed reconnect timer.
-        if let Some(handle) = self.reconnect_handle.take() {
-            ctx.cancel_future(handle);
-        }
+        self.reconnect = None;
 
         // Per-attempt URL refresh hook (e.g. DNS/IP cache of the consumer).
         if let Err(error) = self.refresh_request() {
             // Invalid refreshed URL: fail this attempt through the normal path, as
-            // an immediately-failing connect task.
-            let handle = ctx.spawn(wrap_future::<_, Self>(async {}).map(move |_, actor, ctx| {
-                if actor.owns_handles_of(generation) {
-                    actor.connect_handle = None;
-                }
-                actor.dispatch(Event::ConnectFailed { generation, error }, ctx);
-            }));
-            self.connect_handle = Some(handle);
+            // an immediately-failing connection attempt.
+            self.connect = Some((generation, Box::pin(async { Err(error) })));
             return;
         }
 
@@ -392,25 +408,23 @@ where
             tls: self.tls.clone(),
         };
         let future = self.transport.connect(self.request.clone(), options);
-        let handle = ctx.spawn(
-            wrap_future::<_, Self>(future).map(move |result, actor, ctx| {
-                if actor.owns_handles_of(generation) {
-                    actor.connect_handle = None;
-                }
-                let event = match result {
-                    Ok(transport) => {
-                        actor.pending_transport = Some(transport);
-                        Event::ConnectSucceeded { generation }
-                    }
-                    Err(error) => Event::ConnectFailed { generation, error },
-                };
-                actor.dispatch(event, ctx);
-                // Drop unclaimed halves if the core ignored the result
-                // (stale generation or cancelled attempt).
-                actor.pending_transport = None;
-            }),
-        );
-        self.connect_handle = Some(handle);
+        self.connect = Some((generation, future));
+    }
+
+    /// Feeds the result of a connection attempt into the core.
+    fn on_connect_result(&mut self, generation: u64, result: Result<(BoxSink, BoxStream), Error>) {
+        self.connect = None;
+        let event = match result {
+            Ok(transport) => {
+                self.pending_transport = Some(transport);
+                Event::ConnectSucceeded { generation }
+            }
+            Err(error) => Event::ConnectFailed { generation, error },
+        };
+        self.dispatch(event);
+        // Drop unclaimed halves if the core ignored the result
+        // (stale generation or cancelled attempt).
+        self.pending_transport = None;
     }
 
     /// Polls the URL provider and swaps the request URL if a new one is supplied.
@@ -434,8 +448,8 @@ where
         Ok(())
     }
 
-    /// Starts the connection task and the actor future receiving its events.
-    fn start_connection(&mut self, generation: u64, ctx: &mut Context<Self>) {
+    /// Starts the connection task.
+    fn start_connection(&mut self, generation: u64) {
         let Some((sink, stream)) = self.pending_transport.take() else {
             warn!("[{}] StartConnectionTask without a transport", self.id);
             return;
@@ -444,35 +458,33 @@ where
             close: self.config.close_timeout,
             write: self.config.write_timeout,
         };
-        let (task, mut events) = ConnectionHandle::spawn(&self.id, sink, stream, timeouts);
-        // Actor-owned future: cancelled via its SpawnHandle on teardown, which drops
-        // the event receiver. Events are handled without a detour over the mailbox.
-        let events = futures::stream::poll_fn(move |cx| events.poll_recv(cx));
-        let events = ctx.spawn(
-            wrap_stream::<_, Self>(events)
-                .map(move |event, actor, ctx| actor.on_connection_event(generation, event, ctx))
-                .finish(),
-        );
-        self.connection = Some(Connection { task, events });
+        let (task, events) = ConnectionHandle::spawn(&self.id, sink, stream, timeouts);
+        self.connection = Some(Connection {
+            generation,
+            task,
+            events: Some(events),
+        });
     }
 
     /// Feeds an event of the connection task into the core.
-    fn on_connection_event(
-        &mut self,
-        generation: u64,
-        event: ConnectionEvent,
-        ctx: &mut Context<Self>,
-    ) {
+    fn on_connection_event(&mut self, generation: u64, event: Option<ConnectionEvent>) {
         let event = match event {
-            ConnectionEvent::Read(ReaderEvent::Frame(frame)) => {
+            Some(ConnectionEvent::Read(ReaderEvent::Frame(frame))) => {
                 Event::FrameReceived { generation, frame }
             }
-            ConnectionEvent::Read(ReaderEvent::Ended(error)) => {
+            Some(ConnectionEvent::Read(ReaderEvent::Ended(error))) => {
                 Event::StreamEnded { generation, error }
             }
-            ConnectionEvent::WriteFailed(error) => Event::WriteFailed { generation, error },
+            Some(ConnectionEvent::WriteFailed(error)) => Event::WriteFailed { generation, error },
+            // The task has nothing to report anymore.
+            None => {
+                if let Some(connection) = &mut self.connection {
+                    connection.events = None;
+                }
+                return;
+            }
         };
-        self.dispatch(event, ctx);
+        self.dispatch(event);
     }
 
     /// Hands a core-originated frame (ping, close) to the connection task.
@@ -494,83 +506,46 @@ where
         }
     }
 
-    fn teardown(&mut self, generation: u64, mode: Teardown, ctx: &mut Context<Self>) {
+    fn teardown(&mut self, generation: u64, mode: Teardown) {
         debug!(
             "[{}] Tearing down connection (#{generation}, {mode:?})",
             self.id
         );
+        // Dropping the event receiver stops listening: events of this connection are
+        // of no interest anymore.
         if let Some(connection) = self.connection.take() {
-            // Stop listening: events of this connection are of no interest anymore.
-            ctx.cancel_future(connection.events);
             // The task finishes the connection on its own, see `Teardown`.
             self.closing.retain(|closed| !closed.is_closed());
             self.closing.push(connection.task.shut_down(mode));
         }
-        if let Some(handle) = self.connect_handle.take() {
-            ctx.cancel_future(handle);
-        }
-        if let Some(handle) = self.keepalive_handle.take() {
-            ctx.cancel_future(handle);
-        }
-        if let Some(handle) = self.reconnect_handle.take() {
-            ctx.cancel_future(handle);
-        }
+        self.connect = None;
+        self.keepalive = None;
+        self.reconnect = None;
         self.pending_transport = None;
     }
 
-    /// Resolves once every connection that was torn down so far is closed.
-    fn closed(&mut self) -> impl Future<Output = ()> + use<H> {
+    /// The connections that are closing: a handle waits for them, so that the driver
+    /// does not have to.
+    fn closed(&mut self) -> Vec<Closed> {
         self.closing.retain(|closed| !closed.is_closed());
-        let closing = self.closing.clone();
-        async move {
-            for closed in closing {
-                closed.wait().await;
-            }
-        }
+        self.closing.clone()
     }
 
-    fn arm_reconnect_timer(&mut self, generation: u64, delay: Duration, ctx: &mut Context<Self>) {
-        if let Some(handle) = self.reconnect_handle.take() {
-            ctx.cancel_future(handle);
-        }
+    fn arm_reconnect_timer(&mut self, generation: u64, delay: Duration) {
         info!("[{}] Reconnecting in {delay:?}", self.id);
-        let handle = ctx.run_later(delay, move |actor, ctx| {
-            if actor.owns_handles_of(generation) {
-                actor.reconnect_handle = None;
-            }
-            actor.dispatch(Event::ReconnectTimerFired { generation }, ctx);
-        });
-        self.reconnect_handle = Some(handle);
+        self.reconnect = Some((generation, Box::pin(tokio::time::sleep(delay))));
     }
 
-    /// Whether the stored connect and reconnect handles belong to `generation`.
-    ///
-    /// A cancelled future can still complete once, if it was ready when it was
-    /// cancelled. The core ignores its event; this check keeps it from clearing the
-    /// handle of a newer attempt or timer, which could not be cancelled anymore.
-    fn owns_handles_of(&self, generation: u64) -> bool {
-        self.machine.generation() == generation
-    }
-
-    fn start_keepalive(&mut self, generation: u64, interval: Duration, ctx: &mut Context<Self>) {
-        self.stop_keepalive(ctx);
+    fn start_keepalive(&mut self, generation: u64, interval: Duration) {
         debug!(
             "[{}] Keep-alive started (interval {interval:?}, #{generation})",
             self.id
         );
-        let handle = ctx.run_interval(interval, move |actor, ctx| {
-            actor.dispatch(Event::KeepAliveTick { generation }, ctx);
-        });
-        self.keepalive_handle = Some(handle);
+        // The first tick is due after one interval.
+        let start = tokio::time::Instant::now() + interval;
+        self.keepalive = Some((generation, tokio::time::interval_at(start, interval)));
     }
 
-    fn stop_keepalive(&mut self, ctx: &mut Context<Self>) {
-        if let Some(handle) = self.keepalive_handle.take() {
-            ctx.cancel_future(handle);
-        }
-    }
-
-    /// Invokes a user callback and returns the actions it requested.
     fn emit(&mut self, callback: Callback) -> Vec<HandlerAction> {
         match callback {
             Callback::OnText(text) => {
@@ -606,154 +581,79 @@ where
         }
     }
 
-    /// Common implementation for `SendText` / `SendBinary`: enqueue to the connection
-    /// task, never awaiting in the handler. Returns `NotConnected` immediately when
-    /// there is no active connection, and `SendQueueFull` when the queue limit is
-    /// reached.
-    fn send_message(&mut self, msg: Message) -> ResponseFuture<Result<(), Error>> {
+    /// Sends a message of a client handle. `reply` resolves once the message is
+    /// written; dropping it reports that the connection ended before.
+    fn send_message(&mut self, msg: Message, reply: oneshot::Sender<Result<(), Error>>) {
         if !self.machine.is_connected() {
-            return Box::pin(async { Err(Error::NotConnected) });
+            let _ = reply.send(Err(Error::NotConnected));
+            return;
         }
         if self.send_queue_full() {
-            return Box::pin(async { Err(Error::SendQueueFull) });
+            let _ = reply.send(Err(Error::SendQueueFull));
+            return;
         }
-        let (tx, rx) = oneshot::channel();
-        if !self.enqueue_write(WriteItem { msg, tx: Some(tx) }) {
-            return Box::pin(async { Err(Error::NotConnected) });
-        }
-        Box::pin(async move {
-            match rx.await {
-                Ok(result) => result,
-                // The connection ended before the message was written.
-                Err(_) => Err(Error::NotConnected),
-            }
-        })
+        self.enqueue_write(WriteItem {
+            msg,
+            tx: Some(reply),
+        });
     }
 }
 
 // ============================================================================
-// ACTOR & MESSAGE HANDLERS
+// EVENT SOURCES OF THE DRIVER LOOP
 // ============================================================================
+//
+// Each one waits forever while its resource does not exist.
 
-impl<H: WebSocketMessageHandler> Actor for GenericWebSocketClient<H> {
-    type Context = Context<Self>;
+/// The result of the running connection attempt.
+async fn connect_result(
+    connect: &mut Option<(u64, ConnectFuture)>,
+) -> (u64, Result<(BoxSink, BoxStream), Error>) {
+    match connect {
+        Some((generation, attempt)) => (*generation, attempt.await),
+        None => std::future::pending().await,
+    }
+}
 
-    fn started(&mut self, ctx: &mut Self::Context) {
-        debug!("[{}] WebSocket actor started", self.id);
-        ctx.spawn(AddressWatch);
-        if self.config.connect_on_start {
-            debug!("[{}] Auto-connecting on start", self.id);
-            self.dispatch(Event::ConnectRequested, ctx);
+/// The next event of the connection task; `None` after its last one.
+async fn connection_event(connection: &mut Option<Connection>) -> (u64, Option<ConnectionEvent>) {
+    match connection {
+        Some(Connection {
+            generation,
+            events: Some(events),
+            ..
+        }) => (*generation, events.recv().await),
+        _ => std::future::pending().await,
+    }
+}
+
+/// The armed reconnect timer.
+async fn reconnect_timer(reconnect: &mut Option<(u64, Pin<Box<Sleep>>)>) -> u64 {
+    match reconnect {
+        Some((generation, delay)) => {
+            delay.await;
+            *generation
         }
-    }
-
-    fn stopped(&mut self, ctx: &mut Self::Context) {
-        debug!("[{}] WebSocket actor stopped", self.id);
-        // Graceful close: the detached connection task completes the close handshake
-        // after the actor is gone.
-        self.dispatch(Event::DisconnectRequested, ctx);
+        None => std::future::pending().await,
     }
 }
 
-impl<H: WebSocketMessageHandler> Handler<IsConnected> for GenericWebSocketClient<H> {
-    type Result = bool;
-
-    fn handle(&mut self, _msg: IsConnected, _ctx: &mut Context<Self>) -> Self::Result {
-        self.machine.is_connected()
-    }
-}
-
-impl<H: WebSocketMessageHandler> Handler<Connect> for GenericWebSocketClient<H> {
-    type Result = ResponseFuture<Result<(), Error>>;
-
-    fn handle(&mut self, _msg: Connect, ctx: &mut Context<Self>) -> Self::Result {
-        // Resolved by the CompleteConnect effect: at once if the client is connected,
-        // else with the result of the connection attempt — the one this request
-        // starts, or the one that is running already.
-        let (tx, rx) = oneshot::channel();
-        self.pending_connects.push(tx);
-        self.dispatch(Event::ConnectRequested, ctx);
-        Box::pin(async move {
-            match rx.await {
-                Ok(result) => result,
-                Err(_) => Err(Error::StateChanged),
-            }
-        })
-    }
-}
-
-impl<H: WebSocketMessageHandler> Handler<Disconnect> for GenericWebSocketClient<H> {
-    type Result = ResponseFuture<()>;
-
-    fn handle(&mut self, _msg: Disconnect, ctx: &mut Context<Self>) -> Self::Result {
-        debug!("[{}] Explicit disconnect requested", self.id);
-        self.dispatch(Event::DisconnectRequested, ctx);
-        Box::pin(self.closed())
-    }
-}
-
-impl<H: WebSocketMessageHandler> Handler<Stop> for GenericWebSocketClient<H> {
-    type Result = ResponseFuture<()>;
-
-    fn handle(&mut self, _msg: Stop, ctx: &mut Context<Self>) -> Self::Result {
-        debug!("[{}] Stop requested", self.id);
-        self.dispatch(Event::DisconnectRequested, ctx);
-        ctx.stop();
-        Box::pin(self.closed())
-    }
-}
-
-impl<H: WebSocketMessageHandler> Handler<Close> for GenericWebSocketClient<H> {
-    type Result = ResponseFuture<Result<(), Error>>;
-
-    fn handle(&mut self, msg: Close, ctx: &mut Context<Self>) -> Self::Result {
-        if let Err(error) = validate_close(msg.code, &msg.reason) {
-            return Box::pin(async { Err(error) });
+/// The next tick of the keep-alive timer.
+async fn keepalive_tick(keepalive: &mut Option<(u64, Interval)>) -> u64 {
+    match keepalive {
+        Some((generation, interval)) => {
+            interval.tick().await;
+            *generation
         }
-        debug!(
-            "[{}] Explicit disconnect requested (close code {})",
-            self.id, msg.code
-        );
-        self.dispatch(
-            Event::CloseRequested {
-                close: CloseInfo {
-                    code: msg.code,
-                    reason: msg.reason,
-                },
-                reconnect: msg.reconnect,
-            },
-            ctx,
-        );
-        let closed = self.closed();
-        Box::pin(async move {
-            closed.await;
-            Ok(())
-        })
+        None => std::future::pending().await,
     }
 }
 
-impl<H: WebSocketMessageHandler> Handler<Reconnect> for GenericWebSocketClient<H> {
-    type Result = ();
-
-    fn handle(&mut self, _msg: Reconnect, ctx: &mut Context<Self>) {
-        debug!("[{}] Explicit reconnect requested", self.id);
-        self.dispatch(Event::ReconnectRequested, ctx);
-    }
-}
-
-impl<H: WebSocketMessageHandler> Handler<SendText> for GenericWebSocketClient<H> {
-    type Result = ResponseFuture<Result<(), Error>>;
-
-    fn handle(&mut self, msg: SendText, _ctx: &mut Context<Self>) -> Self::Result {
-        self.send_message(Message::Text(msg.text.into()))
-    }
-}
-
-impl<H: WebSocketMessageHandler> Handler<SendBinary> for GenericWebSocketClient<H> {
-    type Result = ResponseFuture<Result<(), Error>>;
-
-    fn handle(&mut self, msg: SendBinary, _ctx: &mut Context<Self>) -> Self::Result {
-        self.send_message(Message::Binary(msg.data))
+/// The event stream takes an event again, or nobody reads it anymore.
+async fn event_stream_ready(outbox: &Option<Outbox>) {
+    match outbox {
+        Some(outbox) => outbox.ready().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -763,12 +663,12 @@ impl<H: WebSocketMessageHandler> Handler<SendBinary> for GenericWebSocketClient<
 
 #[cfg(test)]
 mod tests {
-    use super::testutil::{
+    use super::*;
+    use crate::net::testutil::{
         MockTransport, blocked_sink, broken_pipe, captured_logs, failing_sink, mock_sink,
         scripted_stream, slow_sink, track_sink, track_stream,
     };
-    use super::*;
-    use crate::{DisconnectReason, WebSocketConfig};
+    use crate::{DisconnectReason, WebSocketConfig, WsClient, WsClientBuilder, WsEvent};
     use bytes::Bytes;
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::{Arc, Mutex};
@@ -864,19 +764,11 @@ mod tests {
             .unwrap()
     }
 
-    fn client(
-        transport: MockTransport,
-        handler: TestHandler,
-    ) -> Addr<GenericWebSocketClient<TestHandler>> {
-        GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config(),
-            handler,
-            Box::new(transport),
-        )
-        .unwrap()
-        .start()
+    fn client(transport: MockTransport, handler: TestHandler) -> WsClient {
+        WsClient::builder("test", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .spawn(handler)
     }
 
     /// Polls `cond` until it holds or the timeout expires.
@@ -892,7 +784,7 @@ mod tests {
         sent.lock().unwrap().iter().any(pred)
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn connect_send_and_receive() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -900,12 +792,12 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
-        assert!(addr.send(IsConnected).await.unwrap());
+        addr.connect().await.unwrap();
+        assert!(addr.is_connected().await);
         assert!(handler.log_contains("connected"));
 
         // outbound
-        addr.send(SendText::new("hello")).await.unwrap().unwrap();
+        addr.send_text("hello").await.unwrap();
         assert!(sent_contains(
             &sent,
             |m| matches!(m, Message::Text(t) if t.as_str() == "hello")
@@ -918,7 +810,7 @@ mod tests {
         wait_until(|| handler.log_contains("text:world"), "inbound text").await;
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn traced_messages_pass_the_redaction_hook() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -929,18 +821,13 @@ mod tests {
             .msg_tracing_out(true)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(handler.clone());
+        addr.connect().await.unwrap();
 
-        addr.send(SendText::new("secret")).await.unwrap().unwrap();
+        addr.send_text("secret").await.unwrap();
         script
             .unbounded_send(Ok(Message::Text("reply".into())))
             .unwrap();
@@ -955,16 +842,16 @@ mod tests {
         ));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn redaction_hook_is_not_called_without_message_tracing() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
-        addr.send(SendText::new("hello")).await.unwrap().unwrap();
+        addr.send_text("hello").await.unwrap();
         script
             .unbounded_send(Ok(Message::Text("world".into())))
             .unwrap();
@@ -980,7 +867,7 @@ mod tests {
         );
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn full_send_queue_rejects_further_messages() {
         let (_script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((blocked_sink(), stream))]);
@@ -988,59 +875,54 @@ mod tests {
             .max_send_queue(2usize)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(TestHandler::default());
+        addr.connect().await.unwrap();
 
         // The first message is taken by the writer, which then blocks on the socket.
-        addr.do_send(SendText::new("in flight"));
+        drop(addr.send_text("in flight"));
         tokio::time::sleep(Duration::from_millis(50)).await;
         // Two more messages fill the queue.
-        addr.do_send(SendText::new("queued 1"));
-        addr.do_send(SendText::new("queued 2"));
+        drop(addr.send_text("queued 1"));
+        drop(addr.send_text("queued 2"));
 
-        let result = addr.send(SendText::new("too many")).await.unwrap();
+        let result = addr.send_text("too many").await;
 
         assert_eq!(result, Err(Error::SendQueueFull));
         // A full queue is not a connection failure.
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn connect_failure_is_reported_to_caller() {
         let (transport, _) = MockTransport::scripted(vec![Err(Error::WebSocket("refused".into()))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        let result = addr.send(Connect).await.unwrap();
+        let result = addr.connect().await;
         assert_eq!(result, Err(Error::WebSocket("refused".into())));
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
         // connect failure must not produce a disconnected callback (edge contract)
         assert_eq!(handler.count("disconnected"), 0);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn connect_while_connected_succeeds() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
         let (transport, attempts) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let addr = client(transport, TestHandler::default());
 
-        addr.send(Connect).await.unwrap().unwrap();
-        let second = addr.send(Connect).await.unwrap();
+        addr.connect().await.unwrap();
+        let second = addr.connect().await;
 
         assert_eq!(second, Ok(()));
         assert_eq!(attempts.lock().unwrap().len(), 1);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn connect_joins_the_attempt_of_connect_on_start() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -1049,56 +931,51 @@ mod tests {
             .connect_on_start(true)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(TestHandler::default());
 
         // The way to wait for the connection of a client that connects on start.
-        let result = addr.send(Connect).await.unwrap();
+        let result = addr.connect().await;
 
         assert_eq!(result, Ok(()));
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
         assert_eq!(attempts.lock().unwrap().len(), 1);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn concurrent_connects_get_the_result_of_the_one_attempt() {
         let (transport, attempts) =
             MockTransport::scripted(vec![Err(Error::WebSocket("refused".into()))]);
         let addr = client(transport, TestHandler::default());
 
-        let (first, second) = futures::join!(addr.send(Connect), addr.send(Connect));
+        let (first, second) = futures::join!(addr.connect(), addr.connect());
 
-        assert_eq!(first.unwrap(), Err(Error::WebSocket("refused".into())));
-        assert_eq!(second.unwrap(), Err(Error::WebSocket("refused".into())));
+        assert_eq!(first, Err(Error::WebSocket("refused".into())));
+        assert_eq!(second, Err(Error::WebSocket("refused".into())));
         assert_eq!(attempts.lock().unwrap().len(), 1);
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnect_cancels_every_pending_connect() {
         tokio::time::pause();
         let (transport, _) = MockTransport::scripted(vec![]);
         let addr = client(transport.hang_attempts(1), TestHandler::default());
 
-        let first = addr.send(Connect);
-        let second = addr.send(Connect);
+        let first = addr.connect();
+        let second = addr.connect();
         tokio::time::sleep(Duration::from_millis(10)).await;
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
 
         let first = tokio::time::timeout(Duration::from_secs(1), first).await;
         let second = tokio::time::timeout(Duration::from_secs(1), second).await;
-        assert_eq!(first.unwrap().unwrap(), Err(Error::StateChanged));
-        assert_eq!(second.unwrap().unwrap(), Err(Error::StateChanged));
+        assert_eq!(first.unwrap(), Err(Error::StateChanged));
+        assert_eq!(second.unwrap(), Err(Error::StateChanged));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn reconnect_while_connecting_starts_a_fresh_attempt() {
         tokio::time::pause();
         let (sink, _sent) = mock_sink(usize::MAX);
@@ -1108,29 +985,24 @@ mod tests {
 
         let refreshed_url = Arc::new(Mutex::new(None::<String>));
         let provider_url = refreshed_url.clone();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://original:1234",
-            config(),
-            handler.clone(),
+        let addr = WsClient::builder("test", "ws://original:1234", config())
+            .unwrap()
             // The attempt to the original address never completes.
-            Box::new(transport.hang_attempts(1)),
-        )
-        .unwrap()
-        .with_url_provider(move || provider_url.lock().unwrap().clone())
-        .start();
-        let connect = addr.send(Connect);
+            .transport(transport.hang_attempts(1))
+            .url_provider(move || provider_url.lock().unwrap().clone())
+            .spawn(handler.clone());
+        let connect = addr.connect();
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         // The address changed: do not wait for the running attempt.
         *refreshed_url.lock().unwrap() = Some("ws://refreshed:5678".into());
-        addr.do_send(Reconnect);
+        addr.reconnect();
 
         // The pending connect request is answered by the new attempt.
         let result = tokio::time::timeout(Duration::from_secs(1), connect)
             .await
             .expect("Reconnect must replace the running attempt");
-        assert_eq!(result.unwrap(), Ok(()));
+        assert_eq!(result, Ok(()));
         assert_eq!(handler.count("connected"), 1);
         let attempts = attempts.lock().unwrap();
         assert_eq!(attempts.len(), 2);
@@ -1138,16 +1010,16 @@ mod tests {
         assert!(attempts[1].uri.contains("refreshed:5678"));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn send_when_disconnected_fails_immediately() {
         let (transport, _) = MockTransport::scripted(vec![]);
         let addr = client(transport, TestHandler::default());
 
-        let result = addr.send(SendText::new("nope")).await.unwrap();
+        let result = addr.send_text("nope").await;
         assert_eq!(result, Err(Error::NotConnected));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn reconnects_after_stream_ends_with_balanced_callbacks() {
         let (sink1, _sent1) = mock_sink(usize::MAX);
         let (script1, stream1) = scripted_stream();
@@ -1158,17 +1030,17 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // server drops the connection
         drop(script1);
         wait_until(|| handler.count("connected") == 2, "automatic reconnect").await;
         assert_eq!(attempts.lock().unwrap().len(), 2);
         assert_eq!(handler.count("disconnected"), 1);
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnect_during_reconnect_stops_attempts() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -1176,14 +1048,14 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // connection drops -> reconnect scheduled (50ms backoff)
         drop(script);
         wait_until(|| handler.count("disconnected") == 1, "disconnect callback").await;
 
         // user disconnects before the timer fires
-        addr.send(Disconnect).await.unwrap();
+        addr.disconnect().await;
 
         // give any (wrongly still armed) timer ample time to fire
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1192,11 +1064,11 @@ mod tests {
             1,
             "no further connect attempts"
         );
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
         assert_eq!(handler.count("disconnected"), 1);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn graceful_disconnect_sends_close_frame_once() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -1204,16 +1076,16 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
         // Not awaited: the mock server never answers the close frame.
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
 
         wait_until(
             || sent_contains(&sent, |m| matches!(m, Message::Close(_))),
             "close frame written",
         )
         .await;
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
         assert_eq!(handler.count("disconnected"), 1);
     }
 
@@ -1224,17 +1096,17 @@ mod tests {
         })
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn close_message_sends_code_and_reason_without_reconnect() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
         let (transport, attempts) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // Not awaited: the mock server never answers the close frame.
-        addr.do_send(Close::new(4000, "going to standby"));
+        drop(addr.close(4000, "going to standby"));
 
         wait_until(
             || sent_close(&sent, 4000, "going to standby"),
@@ -1247,26 +1119,26 @@ mod tests {
         assert_eq!(attempts.lock().unwrap().len(), 1);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn close_message_rejects_invalid_code_and_long_reason() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let addr = client(transport, TestHandler::default());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // 1006 (abnormal closure) must never be sent in a close frame
-        let result = addr.send(Close::new(1006, "")).await.unwrap();
+        let result = addr.close(1006, "").await;
         assert!(matches!(result, Err(Error::InvalidRequest(_))));
-        let result = addr.send(Close::new(1000, "x".repeat(124))).await.unwrap();
+        let result = addr.close(1000, "x".repeat(124)).await;
         assert!(matches!(result, Err(Error::InvalidRequest(_))));
 
         // the connection is left untouched
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
         assert!(!sent_contains(&sent, |m| matches!(m, Message::Close(_))));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn close_action_sends_code_and_reason() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -1278,7 +1150,7 @@ mod tests {
             reconnect: false,
         }]);
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         script
             .unbounded_send(Ok(Message::Text("trigger".into())))
@@ -1289,10 +1161,10 @@ mod tests {
             "close frame written",
         )
         .await;
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn close_with_reconnect_establishes_a_new_connection_after_the_backoff() {
         let (sink1, sent1) = mock_sink(usize::MAX);
         let (_script1, stream1) = scripted_stream();
@@ -1302,10 +1174,10 @@ mod tests {
             MockTransport::scripted(vec![Ok((sink1, stream1)), Ok((sink2, stream2))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // Not awaited: the mock server never answers the close frame.
-        addr.do_send(Close::new(1002, "unexpected message").with_reconnect());
+        drop(addr.close_and_reconnect(1002, "unexpected message"));
 
         wait_until(
             || sent_close(&sent1, 1002, "unexpected message"),
@@ -1318,7 +1190,7 @@ mod tests {
         assert_eq!(handler.count("disconnected"), 1);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn invalid_close_action_falls_back_to_a_normal_closure() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -1330,24 +1202,24 @@ mod tests {
             reconnect: false,
         }]);
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         script
             .unbounded_send(Ok(Message::Text("trigger".into())))
             .unwrap();
 
         wait_until(|| sent_close(&sent, 1000, ""), "close frame written").await;
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn server_close_code_is_reported_before_disconnected() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         script
             .unbounded_send(Ok(Message::Close(Some(CloseFrame {
@@ -1373,7 +1245,7 @@ mod tests {
         assert_eq!(log[closed + 1], "disconnected");
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_failure_triggers_reconnect() {
         let (sink1, _sent1) = mock_sink(0); // first write fails immediately
         let (_script1, stream1) = scripted_stream();
@@ -1384,9 +1256,9 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
-        let result = addr.send(SendText::new("boom")).await.unwrap();
+        let result = addr.send_text("boom").await;
         assert!(matches!(result, Err(Error::SendFailed(_))));
 
         wait_until(
@@ -1401,7 +1273,7 @@ mod tests {
     // HandlerAction execution
     // ========================================================================
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn text_reply_actions_are_sent_in_order() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -1409,7 +1281,7 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         handler.set_text_actions(vec![
             HandlerAction::SendText("reply-1".into()),
@@ -1431,7 +1303,7 @@ mod tests {
         assert!(matches!(&sent[2], Message::Text(t) if t.as_str() == "reply-2"));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn on_connected_actions_are_sent_on_the_new_connection() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -1440,7 +1312,7 @@ mod tests {
         handler.set_connected_actions(vec![HandlerAction::SendText("hello-server".into())]);
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         wait_until(
             || {
@@ -1454,7 +1326,7 @@ mod tests {
         .await;
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnect_action_closes_without_reconnect() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (script, stream) = scripted_stream();
@@ -1462,7 +1334,7 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // fatal message: disconnect, and a send action after it must be dropped
         handler.set_text_actions(vec![
@@ -1474,7 +1346,7 @@ mod tests {
             .unwrap();
 
         wait_until(|| handler.count("disconnected") == 1, "disconnected").await;
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
 
         // no reconnect attempt, close frame sent, dropped frame not sent
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1486,7 +1358,7 @@ mod tests {
         ));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn reconnect_action_establishes_a_fresh_connection() {
         let (sink1, sent1) = mock_sink(usize::MAX);
         let (script1, stream1) = scripted_stream();
@@ -1497,7 +1369,7 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         handler.set_text_actions(vec![HandlerAction::Reconnect]);
         script1
@@ -1509,14 +1381,14 @@ mod tests {
         assert_eq!(handler.count("disconnected"), 1);
         // old connection was closed gracefully
         assert!(sent_contains(&sent1, |m| matches!(m, Message::Close(_))));
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
     }
 
     // ========================================================================
     // Reconnect message
     // ========================================================================
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn reconnect_message_bounces_the_connection() {
         let (sink1, sent1) = mock_sink(usize::MAX);
         let (_script1, stream1) = scripted_stream();
@@ -1527,21 +1399,21 @@ mod tests {
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
 
-        addr.send(Connect).await.unwrap().unwrap();
-        addr.send(Reconnect).await.unwrap();
+        addr.connect().await.unwrap();
+        addr.reconnect();
 
         wait_until(|| handler.count("connected") == 2, "fresh connection").await;
         assert_eq!(attempts.lock().unwrap().len(), 2);
         assert_eq!(handler.count("disconnected"), 1);
         assert!(sent_contains(&sent1, |m| matches!(m, Message::Close(_))));
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
     }
 
     // ========================================================================
     // Maximum reconnection attempts
     // ========================================================================
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn reconnect_exhausted_after_attempt_cap() {
         let (transport, attempts) = MockTransport::scripted(vec![]); // every attempt fails
         let handler = TestHandler::default();
@@ -1550,17 +1422,12 @@ mod tests {
             .max_reconnect_attempts(1u32)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(handler.clone());
 
-        let result = addr.send(Connect).await.unwrap();
+        let result = addr.connect().await;
         assert!(result.is_err());
 
         wait_until(|| handler.count("exhausted") == 1, "exhausted callback").await;
@@ -1568,14 +1435,14 @@ mod tests {
         // no further attempts: initial + 1 reconnect
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(attempts.lock().unwrap().len(), 2);
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
     }
 
     // ========================================================================
     // Per-attempt URL refresh
     // ========================================================================
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn url_provider_is_used_per_attempt() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -1587,18 +1454,13 @@ mod tests {
 
         let refreshed_url = Arc::new(Mutex::new(None::<String>));
         let provider_url = refreshed_url.clone();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://original:1234",
-            config(),
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .with_url_provider(move || provider_url.lock().unwrap().clone())
-        .start();
+        let addr = WsClient::builder("test", "ws://original:1234", config())
+            .unwrap()
+            .transport(transport)
+            .url_provider(move || provider_url.lock().unwrap().clone())
+            .spawn(handler.clone());
 
-        let result = addr.send(Connect).await.unwrap();
+        let result = addr.connect().await;
         assert!(result.is_err());
 
         // refresh the URL before the retry fires
@@ -1611,7 +1473,7 @@ mod tests {
         assert!(attempts[1].uri.contains("refreshed:5678"));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn url_refresh_keeps_all_values_of_a_header() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -1623,17 +1485,12 @@ mod tests {
                 .append("sec-websocket-protocol", protocol.parse().unwrap());
         }
 
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            request,
-            config(),
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .with_url_provider(|| Some("ws://refreshed:5678".into()))
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
+        let addr = WsClient::builder("test", request, config())
+            .unwrap()
+            .transport(transport)
+            .url_provider(|| Some("ws://refreshed:5678".into()))
+            .spawn(TestHandler::default());
+        addr.connect().await.unwrap();
 
         let attempts = attempts.lock().unwrap();
         assert!(attempts[0].uri.contains("refreshed:5678"));
@@ -1646,30 +1503,25 @@ mod tests {
         assert_eq!(attempts[0].headers.get_all("host").iter().count(), 1);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn invalid_provider_url_fails_the_attempt() {
         let (transport, attempts) = MockTransport::scripted(vec![]);
         let handler = TestHandler::default();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config(),
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .with_url_provider(|| Some("not a valid url".into()))
-        .start();
+        let addr = WsClient::builder("test", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .url_provider(|| Some("not a valid url".into()))
+            .spawn(handler.clone());
 
-        let result = addr.send(Connect).await.unwrap();
+        let result = addr.connect().await;
         assert!(matches!(result, Err(Error::InvalidRequest(_))));
         // the transport was never called with the invalid request
         assert!(attempts.lock().unwrap().is_empty());
     }
 
     /// Creates a client for `url` without starting it.
-    fn new_client(url: &str) -> Result<GenericWebSocketClient<TestHandler>, Error> {
-        GenericWebSocketClient::new("test", url, config(), TestHandler::default())
+    fn new_client(url: &str) -> Result<WsClientBuilder, Error> {
+        WsClient::builder("test", url, config())
     }
 
     #[test]
@@ -1705,32 +1557,27 @@ mod tests {
         );
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn provider_url_that_is_not_a_websocket_url_fails_the_attempt() {
         let (transport, attempts) = MockTransport::scripted(vec![]);
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config(),
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .with_url_provider(|| Some("http://localhost".into()))
-        .start();
+        let addr = WsClient::builder("test", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .url_provider(|| Some("http://localhost".into()))
+            .spawn(TestHandler::default());
 
-        let result = addr.send(Connect).await.unwrap();
+        let result = addr.connect().await;
         assert!(matches!(result, Err(Error::InvalidRequest(_))));
         // the transport was never called with the unusable request
         assert!(attempts.lock().unwrap().is_empty());
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
     }
 
     // ========================================================================
     // Frame/message size limits
     // ========================================================================
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn frame_size_limits_are_passed_to_the_transport() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -1740,17 +1587,12 @@ mod tests {
             .max_frame_size(65_536usize)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(TestHandler::default());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         let attempts = attempts.lock().unwrap();
         assert_eq!(
@@ -1761,7 +1603,7 @@ mod tests {
     }
 
     #[cfg(any(feature = "native-tls", feature = "rustls-platform-verifier"))]
-    #[actix_rt::test]
+    #[tokio::test]
     async fn danger_accept_invalid_certs_is_passed_to_the_transport() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
@@ -1770,17 +1612,12 @@ mod tests {
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "wss://localhost",
-            config,
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
+        let addr = WsClient::builder("test", "wss://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(TestHandler::default());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         let attempts = attempts.lock().unwrap();
         // A dedicated connector without verification replaces the transport default.
@@ -1788,14 +1625,14 @@ mod tests {
         assert!(attempts[0].options.tls.connector().unwrap().is_some());
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn default_config_keeps_transport_size_defaults() {
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
         let (transport, attempts) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let addr = client(transport, TestHandler::default());
 
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         let attempts = attempts.lock().unwrap();
         let defaults = WsProtocolConfig::default();
@@ -1824,22 +1661,22 @@ mod tests {
         matches!(msg, Message::Close(_))
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnect_with_a_stalled_writer_fails_pending_sends_and_drops_the_connection() {
         tokio::time::pause();
         let (sink, sink_dropped) = track_sink(blocked_sink());
         let (_script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let addr = client(transport, TestHandler::default());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // The socket does not take any data: one message is stuck in the writer, one
         // waits in the queue.
-        let in_flight = addr.send(SendText::new("in flight"));
-        let queued = addr.send(SendText::new("queued"));
+        let in_flight = addr.send_text("in flight");
+        let queued = addr.send_text("queued");
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
 
         let in_flight = tokio::time::timeout(Duration::from_secs(60), in_flight)
             .await
@@ -1847,15 +1684,15 @@ mod tests {
         let queued = tokio::time::timeout(Duration::from_secs(60), queued)
             .await
             .expect("the queued send must not hang after a disconnect");
-        assert_eq!(in_flight.unwrap(), Err(Error::NotConnected));
-        assert_eq!(queued.unwrap(), Err(Error::NotConnected));
+        assert_eq!(in_flight, Err(Error::NotConnected));
+        assert_eq!(queued, Err(Error::NotConnected));
         assert!(
             sink_dropped.load(SeqCst),
             "the stalled connection must be dropped"
         );
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn keep_alive_timeout_aborts_a_stalled_writer() {
         tokio::time::pause();
         let (sink1, sink1_dropped) = track_sink(blocked_sink());
@@ -1871,17 +1708,12 @@ mod tests {
             .initial_backoff(Duration::from_millis(50))
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
-        let pending = addr.send(SendText::new("stuck"));
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(handler.clone());
+        addr.connect().await.unwrap();
+        let pending = addr.send_text("stuck");
 
         // The silent server is dropped after 2 s; the client reconnects.
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1891,14 +1723,14 @@ mod tests {
         let pending = tokio::time::timeout(Duration::from_millis(100), pending)
             .await
             .expect("a send on the dropped connection must not hang");
-        assert_eq!(pending.unwrap(), Err(Error::NotConnected));
+        assert_eq!(pending, Err(Error::NotConnected));
         assert!(
             sink1_dropped.load(SeqCst),
             "the dead connection must be dropped"
         );
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn local_close_keeps_the_connection_until_the_server_closes() {
         tokio::time::pause();
         let (sink, sent) = mock_sink(usize::MAX);
@@ -1907,9 +1739,9 @@ mod tests {
         let (stream, stream_dropped) = track_stream(stream);
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let addr = client(transport, TestHandler::default());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // The close frame is out, the reply of the server is not in yet.
@@ -1927,7 +1759,7 @@ mod tests {
         assert!(sink_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnect_resolves_when_the_connection_is_closed() {
         tokio::time::pause();
         let (sink, sent) = mock_sink(usize::MAX);
@@ -1935,9 +1767,9 @@ mod tests {
         let (script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let addr = client(transport, TestHandler::default());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
-        let disconnect = addr.send(Disconnect);
+        let disconnect = addr.disconnect();
         tokio::pin!(disconnect);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut disconnect)
@@ -1947,65 +1779,64 @@ mod tests {
         );
         assert!(sent_contains(&sent, is_close));
         // The client is disconnected right away, only the socket lingers.
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
 
         script.unbounded_send(Ok(Message::Close(None))).unwrap();
         drop(script);
         tokio::time::timeout(Duration::from_secs(1), disconnect)
             .await
-            .expect("Disconnect must resolve once the server closed")
-            .unwrap();
+            .expect("Disconnect must resolve once the server closed");
         assert!(sink_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnected_client_stops_when_dropped_despite_a_stalled_writer() {
         tokio::time::pause();
         let (_script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((blocked_sink(), stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
-        addr.do_send(SendText::new("stuck"));
+        addr.connect().await.unwrap();
+        drop(addr.send_text("stuck"));
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
         tokio::time::sleep(Duration::from_millis(10)).await;
         drop(addr);
         tokio::time::sleep(Duration::from_secs(60)).await;
 
-        // The actor owns the second reference to the handler's log.
+        // The driver owns the second reference to the handler's log.
         assert_eq!(
             Arc::strong_count(&handler.log),
             1,
-            "the actor must stop: nothing may keep it alive"
+            "the driver must stop: nothing may keep it alive"
         );
     }
 
     // ------------------------------------------------------------------
-    // Actor lifecycle
+    // Client lifecycle
     // ------------------------------------------------------------------
 
-    /// Whether the actor is gone: it owns the second reference to the handler's log.
-    fn actor_stopped(handler: &TestHandler) -> bool {
+    /// Whether the driver is gone: it owns the second reference to the handler's log.
+    fn client_stopped(handler: &TestHandler) -> bool {
         Arc::strong_count(&handler.log) == 1
     }
 
-    #[actix_rt::test]
-    async fn dropping_the_last_address_closes_a_connected_client() {
+    #[tokio::test]
+    async fn dropping_the_last_handle_closes_a_connected_client() {
         tokio::time::pause();
         let (sink, sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         drop(addr);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         assert!(
-            actor_stopped(&handler),
+            client_stopped(&handler),
             "a client nobody can reach anymore must not stay connected"
         );
         // The connection is closed gracefully, with the usual callbacks.
@@ -2014,14 +1845,14 @@ mod tests {
         assert_eq!(handler.count("disconnected"), 1);
     }
 
-    #[actix_rt::test]
-    async fn dropping_the_last_address_stops_a_reconnecting_client() {
+    #[tokio::test]
+    async fn dropping_the_last_handle_stops_a_reconnecting_client() {
         tokio::time::pause();
         // Every connection attempt fails.
         let (transport, attempts) = MockTransport::scripted(vec![]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        assert!(addr.send(Connect).await.unwrap().is_err());
+        assert!(addr.connect().await.is_err());
 
         drop(addr);
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2029,59 +1860,54 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         assert!(
-            actor_stopped(&handler),
+            client_stopped(&handler),
             "a client nobody can reach anymore must not keep reconnecting"
         );
         assert_eq!(attempts.lock().unwrap().len(), attempts_at_drop);
     }
 
-    #[actix_rt::test]
-    async fn dropping_the_last_address_stops_an_idle_client() {
+    #[tokio::test]
+    async fn dropping_the_last_handle_stops_an_idle_client() {
         let (transport, _) = MockTransport::scripted(vec![]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
 
         drop(addr);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        assert!(actor_stopped(&handler));
+        assert!(client_stopped(&handler));
         assert_eq!(handler.count("disconnected"), 0);
     }
 
-    #[actix_rt::test]
-    async fn another_address_keeps_the_client_running() {
+    #[tokio::test]
+    async fn another_handle_keeps_the_client_running() {
         tokio::time::pause();
         let (sink, sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
-        // A recipient is an address, too.
-        let recipient = addr.clone().recipient::<SendText>();
+        let other = addr.clone();
         drop(addr);
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        assert!(!actor_stopped(&handler));
-        recipient
-            .send(SendText::new("still here"))
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(!client_stopped(&handler));
+        other.send_text("still here").await.unwrap();
         assert!(sent_contains(
             &sent,
             |m| matches!(m, Message::Text(t) if t.as_str() == "still here")
         ));
 
-        drop(recipient);
+        drop(other);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(actor_stopped(&handler));
+        assert!(client_stopped(&handler));
     }
 
-    #[actix_rt::test]
-    async fn stop_closes_the_connection_and_stops_the_actor() {
+    #[tokio::test]
+    async fn stop_closes_the_connection_and_stops_the_client() {
         tokio::time::pause();
         let (sink, sent) = mock_sink(usize::MAX);
         let (sink, sink_dropped) = track_sink(sink);
@@ -2089,9 +1915,9 @@ mod tests {
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
-        let stop = addr.send(Stop);
+        let stop = addr.stop();
         tokio::pin!(stop);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut stop)
@@ -2099,36 +1925,35 @@ mod tests {
                 .is_err(),
             "Stop must not resolve before the server closed"
         );
-        // The actor is gone, although an address of it still exists.
-        assert!(actor_stopped(&handler));
+        // The driver is gone, although a handle of it still exists.
+        assert!(client_stopped(&handler));
         assert!(sent_contains(&sent, is_close));
         assert!(handler.log_contains("closed:ClosedLocally"));
         assert_eq!(handler.count("disconnected"), 1);
-        assert!(addr.send(IsConnected).await.is_err());
+        assert_eq!(addr.connect().await, Err(Error::Stopped));
 
-        // The close handshake completes without the actor.
+        // The close handshake completes without the driver.
         script.unbounded_send(Ok(Message::Close(None))).unwrap();
         drop(script);
         tokio::time::timeout(Duration::from_secs(1), stop)
             .await
-            .expect("Stop must resolve once the server closed")
-            .unwrap();
+            .expect("Stop must resolve once the server closed");
         assert!(sink_dropped.load(SeqCst));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn stop_ends_a_reconnecting_client() {
         tokio::time::pause();
         let (transport, attempts) = MockTransport::scripted(vec![]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        assert!(addr.send(Connect).await.unwrap().is_err());
+        assert!(addr.connect().await.is_err());
 
-        addr.send(Stop).await.unwrap();
+        addr.stop().await;
         let attempts_at_stop = attempts.lock().unwrap().len();
         tokio::time::sleep(Duration::from_secs(60)).await;
 
-        assert!(actor_stopped(&handler));
+        assert!(client_stopped(&handler));
         assert_eq!(attempts.lock().unwrap().len(), attempts_at_stop);
     }
 
@@ -2136,7 +1961,7 @@ mod tests {
     // Actions of on_error, on_closed and on_reconnect_exhausted
     // ------------------------------------------------------------------
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnect_from_on_error_stops_reconnecting() {
         tokio::time::pause();
         let (transport, attempts) = MockTransport::scripted(vec![Err(Error::Http { status: 401 })]);
@@ -2145,7 +1970,7 @@ mod tests {
         *handler.error_actions.lock().unwrap() = vec![HandlerAction::Disconnect];
         let addr = client(transport, handler.clone());
 
-        let result = addr.send(Connect).await.unwrap();
+        let result = addr.connect().await;
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         assert_eq!(result, Err(Error::Http { status: 401 }));
@@ -2156,11 +1981,11 @@ mod tests {
         );
         assert_eq!(handler.count("exhausted"), 0);
         // The client is usable: a new request connects again.
-        assert!(addr.send(Connect).await.unwrap().is_err());
+        assert!(addr.connect().await.is_err());
         assert_eq!(attempts.lock().unwrap().len(), 2);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn disconnect_from_on_closed_stops_reconnecting_after_a_server_close() {
         tokio::time::pause();
         let (sink, _sent) = mock_sink(usize::MAX);
@@ -2169,7 +1994,7 @@ mod tests {
         let handler = TestHandler::default();
         *handler.closed_actions.lock().unwrap() = vec![HandlerAction::Disconnect];
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // An application status that means "do not come back".
         script
@@ -2185,10 +2010,10 @@ mod tests {
         ));
         assert_eq!(handler.count("disconnected"), 1);
         assert_eq!(attempts.lock().unwrap().len(), 1, "no reconnect");
-        assert!(!addr.send(IsConnected).await.unwrap());
+        assert!(!addr.is_connected().await);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn reconnect_from_on_reconnect_exhausted_starts_a_fresh_sequence() {
         tokio::time::pause();
         let (sink, _sent) = mock_sink(usize::MAX);
@@ -2204,26 +2029,21 @@ mod tests {
             .max_reconnect_attempts(1u32)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(handler.clone());
 
-        assert!(addr.send(Connect).await.unwrap().is_err());
+        assert!(addr.connect().await.is_err());
         tokio::time::sleep(Duration::from_secs(10)).await;
 
         // Initial attempt and one retry failed: exhausted, then the handler's retry.
         assert_eq!(handler.count("exhausted"), 1);
         assert_eq!(attempts.lock().unwrap().len(), 3);
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn send_actions_without_a_connection_are_dropped() {
         tokio::time::pause();
         let (transport, attempts) =
@@ -2233,18 +2053,18 @@ mod tests {
             vec![HandlerAction::SendText("nobody to send to".into())];
         let addr = client(transport, handler.clone());
 
-        assert!(addr.send(Connect).await.unwrap().is_err());
+        assert!(addr.connect().await.is_err());
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         // The reconnect policy is not affected: the client keeps retrying.
         assert_eq!(attempts.lock().unwrap().len(), 1);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(attempts.lock().unwrap().len() > 1);
-        assert!(!addr.send(IsConnected).await.unwrap());
-        addr.do_send(Disconnect);
+        assert!(!addr.is_connected().await);
+        drop(addr.disconnect());
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn actions_of_a_stopping_client_are_ignored() {
         tokio::time::pause();
         let (sink, _sent) = mock_sink(usize::MAX);
@@ -2254,13 +2074,13 @@ mod tests {
         // The handler always wants a new connection when one closes.
         *handler.closed_actions.lock().unwrap() = vec![HandlerAction::Reconnect];
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         drop(addr);
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         assert!(handler.log_contains("closed:ClosedLocally"));
-        assert!(actor_stopped(&handler));
+        assert!(client_stopped(&handler));
         assert_eq!(
             attempts.lock().unwrap().len(),
             1,
@@ -2272,17 +2092,17 @@ mod tests {
     // Classification of a lost connection
     // ------------------------------------------------------------------
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_failure_is_reported_with_the_kind_of_the_io_error() {
         let (sink, _sent) = failing_sink(0, broken_pipe);
         let (_script, stream) = scripted_stream();
         let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
         let handler = TestHandler::default();
         let addr = client(transport, handler.clone());
-        addr.send(Connect).await.unwrap().unwrap();
+        addr.connect().await.unwrap();
 
         // The message itself fails with `SendFailed` ...
-        let result = addr.send(SendText::new("lost")).await.unwrap();
+        let result = addr.send_text("lost").await;
         assert!(matches!(result, Err(Error::SendFailed(_))));
 
         // ... the connection ends with the classified error of the socket.
@@ -2294,7 +2114,7 @@ mod tests {
             "{log:?}"
         );
         drop(log);
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
     }
 
     // ------------------------------------------------------------------
@@ -2311,7 +2131,7 @@ mod tests {
 
     /// Message contents are only logged by message tracing, which the handler can
     /// redact. No other log line may contain them, at any level.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn message_contents_are_not_logged() {
         captured_logs(); // install the logger
         let (sink, sent) = mock_sink(usize::MAX);
@@ -2322,16 +2142,11 @@ mod tests {
             HandlerAction::SendText("secret-reply-4711".into()),
             HandlerAction::SendBinary(Bytes::from_static(b"\x01\x02\x03\x04\x05\x06\x07")),
         ]);
-        let addr = GenericWebSocketClient::with_transport(
-            "log-contents",
-            "ws://localhost",
-            config(),
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
+        let addr = WsClient::builder("log-contents", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .spawn(handler.clone());
+        addr.connect().await.unwrap();
 
         script
             .unbounded_send(Ok(Message::Text("secret-inbound-4711".into())))
@@ -2341,10 +2156,7 @@ mod tests {
                 b"\x11\x12\x13\x14\x15\x16\x17",
             ))))
             .unwrap();
-        addr.send(SendText::new("secret-outbound-4711"))
-            .await
-            .unwrap()
-            .unwrap();
+        addr.send_text("secret-outbound-4711").await.unwrap();
         wait_until(|| sent.lock().unwrap().len() == 3, "all frames sent").await;
         wait_until(|| handler.log_contains("binary:7"), "binary received").await;
 
@@ -2358,29 +2170,24 @@ mod tests {
         // Binary payloads as Debug print them.
         assert_eq!(logged("\\x11\\x12\\x13"), Vec::<String>::new());
         assert_eq!(logged("\\x01\\x02\\x03"), Vec::<String>::new());
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
     }
 
     /// A URL can carry credentials: as user info, or as a token in the query.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn url_secrets_are_not_logged() {
         captured_logs(); // install the logger
         let (sink, _sent) = mock_sink(usize::MAX);
         let (_script, stream) = scripted_stream();
         let (transport, attempts) = MockTransport::scripted(vec![Ok((sink, stream))]);
-        let addr = GenericWebSocketClient::with_transport(
-            "log-url",
-            "ws://original:1234",
-            config(),
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .with_url_provider(|| {
-            Some("ws://user:password-4711@refreshed:5678/socket?token=token-4711".into())
-        })
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
+        let addr = WsClient::builder("log-url", "ws://original:1234", config())
+            .unwrap()
+            .transport(transport)
+            .url_provider(|| {
+                Some("ws://user:password-4711@refreshed:5678/socket?token=token-4711".into())
+            })
+            .spawn(TestHandler::default());
+        addr.connect().await.unwrap();
 
         // The secrets are used for the connection ...
         assert!(attempts.lock().unwrap()[0].uri.contains("token-4711"));
@@ -2388,31 +2195,26 @@ mod tests {
         assert!(!logged("refreshed:5678/socket").is_empty());
         assert_eq!(logged("token-4711"), Vec::<String>::new());
         assert_eq!(logged("password-4711"), Vec::<String>::new());
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
     }
 
     /// The error of an invalid URL reaches the caller, `on_error` and the log.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn url_secrets_are_not_part_of_an_error() {
         captured_logs(); // install the logger
         let (transport, _) = MockTransport::scripted(vec![]);
-        let addr = GenericWebSocketClient::with_transport(
-            "log-error",
-            "ws://localhost",
-            config(),
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .with_url_provider(|| Some("not a url/socket?token=token-4712".into()))
-        .start();
+        let addr = WsClient::builder("log-error", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .url_provider(|| Some("not a url/socket?token=token-4712".into()))
+            .spawn(TestHandler::default());
 
-        let error = addr.send(Connect).await.unwrap().unwrap_err();
+        let error = addr.connect().await.unwrap_err();
 
         assert!(matches!(error, Error::InvalidRequest(_)));
         assert!(!error.to_string().contains("token-4712"), "{error}");
         assert_eq!(logged("token-4712"), Vec::<String>::new());
-        addr.do_send(Disconnect);
+        drop(addr.disconnect());
     }
 
     // ------------------------------------------------------------------
@@ -2422,7 +2224,7 @@ mod tests {
     /// A ping must not wait behind the messages of the application: on a slow
     /// connection with a backlog, it would reach the server too late to be answered
     /// in time, and a working connection would be dropped.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn keep_alive_ping_does_not_wait_behind_queued_messages() {
         tokio::time::pause();
         // The connection takes 100 ms per message.
@@ -2434,20 +2236,15 @@ mod tests {
             .max_missed_pongs(10u32)
             .build()
             .unwrap();
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config,
-            TestHandler::default(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
+        let addr = WsClient::builder("test", "ws://localhost", config)
+            .unwrap()
+            .transport(transport)
+            .spawn(TestHandler::default());
+        addr.connect().await.unwrap();
 
         // A backlog of 5 seconds.
         for i in 0..50 {
-            addr.do_send(SendText::new(format!("message {i}")));
+            drop(addr.send_text(format!("message {i}")));
         }
         // The first ping is due after 1 second, with 40 messages still waiting.
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -2481,9 +2278,9 @@ mod tests {
     async fn client_of_a_server_that_does_not_read(
         write_timeout: Option<Duration>,
     ) -> (
-        Addr<GenericWebSocketClient<TestHandler>>,
+        WsClient,
         TestHandler,
-        actix::prelude::Request<GenericWebSocketClient<TestHandler>, SendText>,
+        impl Future<Output = Result<(), Error>>,
     ) {
         let (script, stream) = scripted_stream();
         let (sink2, _sent2) = mock_sink(usize::MAX);
@@ -2497,19 +2294,14 @@ mod tests {
         if let Some(limit) = write_timeout {
             config = config.write_timeout(limit);
         }
-        let addr = GenericWebSocketClient::with_transport(
-            "test",
-            "ws://localhost",
-            config.build().unwrap(),
-            handler.clone(),
-            Box::new(transport),
-        )
-        .unwrap()
-        .start();
-        addr.send(Connect).await.unwrap().unwrap();
+        let addr = WsClient::builder("test", "ws://localhost", config.build().unwrap())
+            .unwrap()
+            .transport(transport)
+            .spawn(handler.clone());
+        addr.connect().await.unwrap();
 
         // The server sends an event twice a second, for as long as it is connected.
-        actix::spawn(async move {
+        tokio::spawn(async move {
             while script
                 .unbounded_send(Ok(Message::Binary(Bytes::from_static(b"event"))))
                 .is_ok()
@@ -2520,11 +2312,11 @@ mod tests {
             let _script2 = script2;
             std::future::pending::<()>().await;
         });
-        let pending = addr.send(SendText::new("stuck"));
+        let pending = addr.send_text("stuck");
         (addr, handler, pending)
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_timeout_drops_a_connection_that_takes_no_data() {
         tokio::time::pause();
         let limit = Duration::from_secs(10);
@@ -2536,16 +2328,16 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_millis(100), pending)
             .await
             .expect("the send must not hang");
-        assert!(matches!(result.unwrap(), Err(Error::SendFailed(_))));
+        assert!(matches!(result, Err(Error::SendFailed(_))));
         assert!(handler.log_contains("error:Write timeout"));
         assert!(handler.log_contains("closed:Error(WriteTimeout)"));
         assert_eq!(handler.count("connected"), 2);
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
     }
 
     /// The same server without a write timeout, as a reference: nothing ends the
     /// connection, because the keep-alive sees a server that is alive.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn without_a_write_timeout_a_server_that_does_not_read_is_not_noticed() {
         tokio::time::pause();
         let (addr, handler, pending) = client_of_a_server_that_does_not_read(None).await;
@@ -2554,12 +2346,155 @@ mod tests {
 
         assert_eq!(handler.count("connected"), 1);
         assert_eq!(handler.count("disconnected"), 0);
-        assert!(addr.send(IsConnected).await.unwrap());
+        assert!(addr.is_connected().await);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), pending)
                 .await
                 .is_err(),
             "the send is still waiting"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Event stream
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn event_stream_reports_what_a_handler_is_called_with() {
+        let (sink, _sent) = mock_sink(usize::MAX);
+        let (script, stream) = scripted_stream();
+        let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
+        let (addr, mut events) = WsClient::builder("test", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .spawn_events();
+
+        addr.connect().await.unwrap();
+        script
+            .unbounded_send(Ok(Message::Text("world".into())))
+            .unwrap();
+        assert_eq!(events.recv().await, Some(WsEvent::Connected));
+        assert_eq!(events.recv().await, Some(WsEvent::Text("world".into())));
+
+        addr.stop().await;
+        assert_eq!(
+            events.recv().await,
+            Some(WsEvent::Closed(DisconnectReason::ClosedLocally))
+        );
+        assert_eq!(events.recv().await, Some(WsEvent::Disconnected));
+        // The stream ends with the client.
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn full_event_stream_stops_reading_the_connection() {
+        const MESSAGES: usize = 500;
+        let (sink, _sent) = mock_sink(usize::MAX);
+        let (script, stream) = scripted_stream();
+        // Counts the messages the client took from the connection.
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = read.clone();
+        let stream = futures::StreamExt::inspect(stream, move |_| {
+            counter.fetch_add(1, SeqCst);
+        });
+        let (transport, _) = MockTransport::scripted(vec![Ok((sink, Box::pin(stream)))]);
+        let (addr, mut events) = WsClient::builder("test", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .spawn_events();
+        addr.connect().await.unwrap();
+
+        for i in 0..MESSAGES {
+            script
+                .unbounded_send(Ok(Message::Text(i.to_string().into())))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Nobody takes the events: most messages are still on the connection.
+        assert!(
+            read.load(SeqCst) < MESSAGES / 2,
+            "read {} messages",
+            read.load(SeqCst)
+        );
+        // A request is still answered.
+        assert!(addr.is_connected().await);
+
+        // Every message arrives once its predecessors are taken, in order.
+        assert_eq!(events.recv().await, Some(WsEvent::Connected));
+        for i in 0..MESSAGES {
+            assert_eq!(events.recv().await, Some(WsEvent::Text(i.to_string())));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_event_stream_does_not_stop_the_client() {
+        let (sink, sent) = mock_sink(usize::MAX);
+        let (script, stream) = scripted_stream();
+        let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
+        let (addr, events) = WsClient::builder("test", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .spawn_events();
+        drop(events);
+        addr.connect().await.unwrap();
+
+        // More messages than the stream would hold.
+        for i in 0..100 {
+            script
+                .unbounded_send(Ok(Message::Text(i.to_string().into())))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        addr.send_text("still here").await.unwrap();
+        assert!(sent_contains(
+            &sent,
+            |m| matches!(m, Message::Text(t) if t.as_str() == "still here")
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Stopped client, client run by the application
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn stopped_client_answers_every_request() {
+        let (transport, _) = MockTransport::scripted(vec![]);
+        let addr = client(transport, TestHandler::default());
+        addr.stop().await;
+
+        assert_eq!(addr.connect().await, Err(Error::Stopped));
+        assert_eq!(addr.send_text("nope").await, Err(Error::Stopped));
+        assert!(!addr.is_connected().await);
+        assert_eq!(addr.close(1000, "").await, Ok(()));
+        addr.disconnect().await;
+        addr.reconnect();
+        addr.stop().await;
+    }
+
+    #[tokio::test]
+    async fn built_client_runs_once_its_driver_does() {
+        let (sink, _sent) = mock_sink(usize::MAX);
+        let (_script, stream) = scripted_stream();
+        let (transport, _) = MockTransport::scripted(vec![Ok((sink, stream))]);
+        let handler = TestHandler::default();
+        let (addr, driver) = WsClient::builder("test", "ws://localhost", config())
+            .unwrap()
+            .transport(transport)
+            .build(handler.clone());
+
+        // Requested before the client runs.
+        let connect = addr.connect();
+        let driver = tokio::spawn(driver);
+        connect.await.unwrap();
+        assert!(handler.log_contains("connected"));
+
+        // The driver completes when the client stopped.
+        drop(addr);
+        tokio::time::timeout(Duration::from_secs(1), driver)
+            .await
+            .expect("the driver must end with its last handle")
+            .unwrap();
     }
 }

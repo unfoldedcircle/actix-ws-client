@@ -25,7 +25,7 @@ pub struct WebSocketConfig {
     ///
     /// Disable it for servers that require an application-level heartbeat instead:
     /// the consumer then sends its own heartbeat messages and requests a
-    /// [`crate::HandlerAction::Reconnect`] or sends [`crate::Reconnect`] when the
+    /// [`crate::HandlerAction::Reconnect`] or calls [`crate::WsClient::reconnect`] when the
     /// server stops answering. Pings of the server are answered in any case.
     ///
     /// Default is true.
@@ -49,10 +49,10 @@ pub struct WebSocketConfig {
     /// Default is 5.
     #[builder(default = "5")]
     pub(crate) max_redirects: u8,
-    /// Whether to automatically connect when the actor starts.
+    /// Whether to automatically connect when the client starts.
     ///
-    /// If true, the client will initiate a connection as soon as the actor is started,
-    /// without needing an explicit [`crate::Connect`] message.
+    /// If true, the client will initiate a connection as soon as it is started,
+    /// without needing an explicit [`crate::WsClient::connect`] request.
     ///
     /// Default is false.
     #[builder(default = "false")]
@@ -96,7 +96,7 @@ pub struct WebSocketConfig {
     /// How long a closing connection waits for the server.
     ///
     /// A connection is closed with a close handshake: after the close frame was sent
-    /// ([`crate::Disconnect`], [`crate::Close`], [`crate::Reconnect`]) or received,
+    /// ([`crate::WsClient::disconnect`], [`crate::WsClient::close`], [`crate::WsClient::reconnect`]) or received,
     /// the client waits until the server closed the connection. If that takes longer
     /// than this timeout, the connection is dropped; messages that could not be
     /// written until then fail with [`crate::Error::NotConnected`].
@@ -141,7 +141,7 @@ pub struct WebSocketConfig {
     /// `None` (default) retries forever. When the cap is reached, the client stops
     /// reconnecting and calls
     /// [`crate::WebSocketMessageHandler::on_reconnect_exhausted`]; a new
-    /// [`crate::Connect`] or [`crate::Reconnect`] message starts a fresh attempt
+    /// [`crate::WsClient::connect`] or [`crate::WsClient::reconnect`] request starts a fresh attempt
     /// sequence. The counter resets after a connection stayed up for
     /// `min_stable_uptime`. `Some(0)` disables reconnection entirely.
     #[builder(default)]

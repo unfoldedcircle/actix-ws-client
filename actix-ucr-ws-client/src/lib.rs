@@ -1,25 +1,13 @@
-//! # Actix WS Client
+//! # Actix UCR WS Client
 //!
-//! A flexible, actor-based WebSocket client for [Actix](https://actix.rs).
+//! An [Actix](https://actix.rs) actor for the WebSocket client of the
+//! [`ucr_ws_client`] crate.
 //!
 //! This crate provides a [`GenericWebSocketClient`] actor that manages a WebSocket
 //! connection, including automatic reconnection with jittered exponential backoff and
-//! ping/pong keep-alive.
-//!
-//! ## Design
-//!
-//! The crate follows the [sans-IO](https://sans-io.readthedocs.io/) pattern: all
-//! connection/reconnection/keep-alive policy lives in a pure, synchronous state
-//! machine (`core`), which is fully unit-tested without sockets or timers. A thin
-//! Actix adapter (`actor`) executes the machine's effects and feeds real-world
-//! happenings back as events. See `README.md` for the full design description.
-//!
-//! ## TLS
-//!
-//! The TLS backend for `wss://` connections is selected with cargo features:
-//! `native-tls` (default) or `rustls-platform-verifier`. With rustls the application
-//! must install a `CryptoProvider`. See `README.md` for the details and the TLS
-//! options of [`WebSocketConfig`].
+//! ping/pong keep-alive. The actor is a thin wrapper around
+//! [`ucr_ws_client::WsClient`]: see that crate and `README.md` for the design, the
+//! TLS backends and the configuration.
 //!
 //! ## Lifecycle
 //!
@@ -37,7 +25,7 @@
 //!
 //! ```rust,no_run
 //! use actix::prelude::*;
-//! use actix_ws_client::{GenericWebSocketClient, HandlerAction, WebSocketConfig, WebSocketMessageHandler, Connect, SendText};
+//! use actix_ucr_ws_client::{GenericWebSocketClient, HandlerAction, WebSocketConfig, WebSocketMessageHandler, Connect, SendText};
 //! use bytes::Bytes;
 //!
 //! struct MyHandler;
@@ -77,19 +65,13 @@
 #![deny(missing_docs)]
 
 mod actor;
-mod config;
-mod core;
-mod error;
-mod handler;
 mod message;
-mod redact;
-mod tls;
 
 pub use actor::GenericWebSocketClient;
-pub use config::{WebSocketConfig, WebSocketConfigBuilder, WebSocketConfigBuilderError};
-pub use error::Error;
-pub use handler::{DisconnectReason, HandlerAction, TraceDirection, WebSocketMessageHandler};
 pub use message::{Close, Connect, Disconnect, IsConnected, Reconnect, SendBinary, SendText, Stop};
-pub use tls::Certificate;
 #[cfg(any(feature = "native-tls", feature = "rustls-platform-verifier"))]
-pub use tls::TlsConnector;
+pub use ucr_ws_client::TlsConnector;
+pub use ucr_ws_client::{
+    Certificate, DisconnectReason, Error, HandlerAction, TraceDirection, WebSocketConfig,
+    WebSocketConfigBuilder, WebSocketConfigBuilderError, WebSocketMessageHandler,
+};

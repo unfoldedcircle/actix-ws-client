@@ -1,0 +1,34 @@
+[package]
+name = "actix-ucr-ws-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Actix actor for the ucr-ws-client WebSocket client with automatic reconnection and ping/pong keep-alive"
+repository.workspace = true
+readme = "README.md"
+keywords = ["websocket", "actix", "client", "reconnect"]
+categories = ["network-programming", "web-programming::websocket", "asynchronous"]
+
+[package.metadata.docs.rs]
+# Document the API of both TLS backends.
+all-features = true
+
+[features]
+default = ["native-tls"]
+# The TLS backends of ucr-ws-client, see there.
+native-tls = ["ucr-ws-client/native-tls"]
+rustls-platform-verifier = ["ucr-ws-client/rustls-platform-verifier"]
+
+[dependencies]
+ucr-ws-client = { version = "0.3.0", path = "../ucr-ws-client", default-features = false }
+actix = "0.13"
+bytes = "1"
+
+[dev-dependencies]
+actix-rt = "2.10"
+env_logger = "0.11"
+futures = "0.3"
+tokio = { version = "1.42", features = ["macros", "rt", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = "0.30"

@@ -4,8 +4,8 @@
 //! implementation to drive the client deterministically without TCP.
 
 use crate::Error;
-use crate::actor::tcp;
 use crate::core::event::{CloseInfo, Frame};
+use crate::net::tcp;
 use crate::redact;
 use crate::tls::TlsContext;
 use futures::stream::StreamExt;
@@ -61,7 +61,7 @@ pub(crate) struct ConnectOptions {
 /// Connects a WebSocket and returns the split transport halves.
 ///
 /// Object safe by returning a boxed future (no `async-trait` dependency).
-pub(crate) trait Transport: Unpin + 'static {
+pub(crate) trait Transport: Send + 'static {
     /// Establishes a connection for `request` according to `options`.
     fn connect(&self, request: WsRequest, options: ConnectOptions) -> ConnectFuture;
 }

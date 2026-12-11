@@ -5,11 +5,6 @@
 //! is built with (`native-tls` or `rustls-platform-verifier`).
 #![cfg(any(feature = "native-tls", feature = "rustls-platform-verifier"))]
 
-use actix::prelude::*;
-use actix_ws_client::{
-    Certificate, Connect, DisconnectReason, Error, GenericWebSocketClient, HandlerAction, SendText,
-    TlsConnector, WebSocketConfig, WebSocketConfigBuilder, WebSocketMessageHandler,
-};
 use futures::{SinkExt, StreamExt};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -21,6 +16,10 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::protocol::Message;
+use ucr_ws_client::{
+    Certificate, DisconnectReason, Error, HandlerAction, TlsConnector, WebSocketConfig,
+    WebSocketConfigBuilder, WebSocketMessageHandler, WsClient,
+};
 
 #[derive(Clone, Default)]
 struct RecordingHandler {
@@ -77,7 +76,7 @@ async fn spawn_tls_echo_server_with(
     ca_params.not_after = not_after.into();
     ca_params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "actix-ws-client test CA");
+        .push(rcgen::DnType::CommonName, "ucr-ws-client test CA");
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let issuer = Issuer::from_params(&ca_params, &ca_key);
 
@@ -152,23 +151,16 @@ fn config() -> WebSocketConfigBuilder {
     WebSocketConfig::builder().max_reconnect_attempts(0u32)
 }
 
-fn start_client(
-    url: &str,
-    config: WebSocketConfig,
-    handler: RecordingHandler,
-) -> Addr<GenericWebSocketClient<RecordingHandler>> {
+fn start_client(url: &str, config: WebSocketConfig, handler: RecordingHandler) -> WsClient {
     install_crypto_provider();
-    GenericWebSocketClient::new("tls", url, config, handler)
+    WsClient::builder("tls", url, config)
         .unwrap()
-        .start()
+        .spawn(handler)
 }
 
-async fn assert_echo(
-    client: &Addr<GenericWebSocketClient<RecordingHandler>>,
-    handler: &RecordingHandler,
-) {
-    client.send(Connect).await.unwrap().unwrap();
-    client.send(SendText::new("secure")).await.unwrap().unwrap();
+async fn assert_echo(client: &WsClient, handler: &RecordingHandler) {
+    client.connect().await.unwrap();
+    client.send_text("secure").await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !handler.texts.lock().unwrap().iter().any(|t| t == "secure") {
         assert!(Instant::now() < deadline, "timed out waiting for the echo");
@@ -176,13 +168,13 @@ async fn assert_echo(
     }
 }
 
-#[actix_rt::test]
+#[tokio::test]
 async fn untrusted_certificate_is_rejected_with_a_tls_error() {
     let server = spawn_tls_echo_server().await;
     let handler = RecordingHandler::default();
     let client = start_client(&server.url, config().build().unwrap(), handler.clone());
 
-    let result = client.send(Connect).await.unwrap();
+    let result = client.connect().await;
 
     assert!(matches!(result, Err(Error::Tls(_))), "got: {result:?}");
     assert!(matches!(
@@ -191,7 +183,7 @@ async fn untrusted_certificate_is_rejected_with_a_tls_error() {
     ));
 }
 
-#[actix_rt::test]
+#[tokio::test]
 async fn danger_accept_invalid_certs_connects_to_an_untrusted_server() {
     let server = spawn_tls_echo_server().await;
     let handler = RecordingHandler::default();
@@ -203,7 +195,7 @@ async fn danger_accept_invalid_certs_connects_to_an_untrusted_server() {
 
 /// Certificate *and* host name verification are disabled: the certificate is issued
 /// for `localhost`, not for the IP address.
-#[actix_rt::test]
+#[tokio::test]
 async fn danger_accept_invalid_certs_ignores_the_host_name() {
     let server = spawn_tls_echo_server().await;
     let url = server.url.replace("localhost", "127.0.0.1");
@@ -214,7 +206,7 @@ async fn danger_accept_invalid_certs_ignores_the_host_name() {
     assert_echo(&client, &handler).await;
 }
 
-#[actix_rt::test]
+#[tokio::test]
 async fn der_root_certificate_is_trusted() {
     let server = spawn_tls_echo_server().await;
     let handler = RecordingHandler::default();
@@ -227,7 +219,7 @@ async fn der_root_certificate_is_trusted() {
     assert_echo(&client, &handler).await;
 }
 
-#[actix_rt::test]
+#[tokio::test]
 async fn pem_root_certificate_is_trusted() {
     let server = spawn_tls_echo_server().await;
     let handler = RecordingHandler::default();
@@ -241,7 +233,7 @@ async fn pem_root_certificate_is_trusted() {
 }
 
 /// A trusted root does not disable host name verification.
-#[actix_rt::test]
+#[tokio::test]
 async fn root_certificate_does_not_disable_host_name_verification() {
     let server = spawn_tls_echo_server().await;
     let url = server.url.replace("localhost", "127.0.0.1");
@@ -252,12 +244,12 @@ async fn root_certificate_does_not_disable_host_name_verification() {
         .unwrap();
     let client = start_client(&url, config, handler.clone());
 
-    let result = client.send(Connect).await.unwrap();
+    let result = client.connect().await;
 
     assert!(matches!(result, Err(Error::Tls(_))), "got: {result:?}");
 }
 
-#[actix_rt::test]
+#[tokio::test]
 async fn invalid_root_certificate_fails_the_connect_with_a_tls_error() {
     let server = spawn_tls_echo_server().await;
     let handler = RecordingHandler::default();
@@ -267,14 +259,14 @@ async fn invalid_root_certificate_fails_the_connect_with_a_tls_error() {
         .unwrap();
     let client = start_client(&server.url, config, handler.clone());
 
-    let result = client.send(Connect).await.unwrap();
+    let result = client.connect().await;
 
     assert!(matches!(result, Err(Error::Tls(_))), "got: {result:?}");
 }
 
 /// A ready-made rustls configuration is used as is, also when native-tls is compiled in.
 #[cfg(feature = "rustls-platform-verifier")]
-#[actix_rt::test]
+#[tokio::test]
 async fn ready_made_rustls_connector_is_used() {
     let server = spawn_tls_echo_server().await;
     let mut roots = rustls::RootCertStore::empty();
@@ -298,7 +290,7 @@ async fn ready_made_rustls_connector_is_used() {
 }
 
 #[cfg(feature = "native-tls")]
-#[actix_rt::test]
+#[tokio::test]
 async fn ready_made_native_tls_connector_is_used() {
     let server = spawn_tls_echo_server().await;
     let connector = native_tls::TlsConnector::builder()
@@ -341,19 +333,15 @@ fn tls_connector_cannot_be_combined_with_other_tls_options() {
 
 /// A server that goes away without closing the TLS connection is reported like on a
 /// plain connection: as the end of the stream, not as an error.
-#[actix_rt::test]
+#[tokio::test]
 async fn connection_dropped_by_the_server_is_reported_as_stream_ended() {
     let server = spawn_tls_echo_server().await;
     let handler = RecordingHandler::default();
     let config = config().danger_accept_invalid_certs(true).build().unwrap();
     let client = start_client(&server.url, config, handler.clone());
-    client.send(Connect).await.unwrap().unwrap();
+    client.connect().await.unwrap();
 
-    client
-        .send(SendText::new("drop me"))
-        .await
-        .unwrap()
-        .unwrap();
+    client.send_text("drop me").await.unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while handler.closed.lock().unwrap().is_empty() {
@@ -368,7 +356,7 @@ async fn connection_dropped_by_the_server_is_reported_as_stream_ended() {
 }
 
 /// Many embedded devices do not speak TLS 1.3 yet.
-#[actix_rt::test]
+#[tokio::test]
 async fn tls12_only_server_is_supported() {
     let server = spawn_tls_echo_server_with(&[&rustls::version::TLS12]).await;
     let handler = RecordingHandler::default();
@@ -398,7 +386,7 @@ fn unrelated_ca_pem() -> String {
 
 /// A PEM file often holds several certificates: every one of them is trusted, not
 /// only the first.
-#[actix_rt::test]
+#[tokio::test]
 async fn every_certificate_of_a_pem_bundle_is_trusted() {
     let server = spawn_tls_echo_server().await;
     let bundle = format!("{}\n{}", unrelated_ca_pem(), server.ca_pem);
@@ -412,7 +400,7 @@ async fn every_certificate_of_a_pem_bundle_is_trusted() {
     assert_echo(&client, &handler).await;
 }
 
-#[actix_rt::test]
+#[tokio::test]
 async fn pem_without_a_certificate_fails_the_connect_with_a_tls_error() {
     let server = spawn_tls_echo_server().await;
     let handler = RecordingHandler::default();
@@ -422,7 +410,7 @@ async fn pem_without_a_certificate_fails_the_connect_with_a_tls_error() {
         .unwrap();
     let client = start_client(&server.url, config, handler.clone());
 
-    let result = client.send(Connect).await.unwrap();
+    let result = client.connect().await;
 
     assert!(matches!(result, Err(Error::Tls(_))), "got: {result:?}");
 }

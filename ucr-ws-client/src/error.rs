@@ -1,9 +1,9 @@
-//! Error type of the `actix-ws-client` crate.
+//! Error type of the `ucr-ws-client` crate.
 
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
-/// Errors that can occur when using the `actix-ws-client` crate.
+/// Errors that can occur when using the `ucr-ws-client` crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -36,17 +36,19 @@ pub enum Error {
     /// Operation cannot proceed because the client is not connected.
     NotConnected,
     /// The operation was cancelled by a state change of the client: a
-    /// [`crate::Connect`] request whose connection attempt was cancelled by a
+    /// [`crate::WsClient::connect`] request whose connection attempt was cancelled by a
     /// disconnect.
     StateChanged,
     /// Sending a message over the socket failed: the answer to the
-    /// [`crate::SendText`] / [`crate::SendBinary`] request of that message. The
+    /// [`crate::WsClient::send_text`] / [`crate::WsClient::send_binary`] request of that message. The
     /// connection ends with the classified error of the socket, see
     /// [`crate::DisconnectReason::Error`].
     SendFailed(String),
     /// The message was not accepted because the send queue is full, see
     /// [`crate::WebSocketConfig`] `max_send_queue`.
     SendQueueFull,
+    /// The client stopped: after [`crate::WsClient::stop`], or its task ended.
+    Stopped,
 }
 
 impl std::fmt::Display for Error {
@@ -66,6 +68,7 @@ impl std::fmt::Display for Error {
             Error::StateChanged => write!(f, "State changed during operation"),
             Error::SendFailed(e) => write!(f, "Send failed: {e}"),
             Error::SendQueueFull => write!(f, "Send queue full"),
+            Error::Stopped => write!(f, "Client stopped"),
         }
     }
 }

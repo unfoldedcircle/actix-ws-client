@@ -1,10 +1,10 @@
-//! Write side of the connection task, see [`crate::actor::connection`].
+//! Write side of the connection task, see [`crate::net::connection`].
 //!
 //! The writer owns the `Sink` half of the connection for the connection's entire
-//! lifetime — it is never lent back to the actor. The actor only holds the channel
+//! lifetime — it is never lent back to the driver. The driver only holds the channel
 //! `Sender`:
 //!
-//! - Sending is a synchronous, non-awaiting channel push in the actor.
+//! - Sending is a synchronous, non-awaiting channel push in the driver.
 //! - Writes are serialized FIFO by the single-consumer channel.
 //! - Once the `Sender` is dropped, the writer writes the remaining queue (so a final
 //!   Close frame still reaches the wire) and ends.
@@ -16,7 +16,7 @@
 //! by dropping it; the messages it still holds are dropped with it.
 
 use crate::Error;
-use crate::actor::transport::BoxSink;
+use crate::net::transport::BoxSink;
 use futures::SinkExt;
 use log::debug;
 use std::sync::Arc;
@@ -37,9 +37,9 @@ pub(crate) struct WriteItem {
 /// Runs the writer loop until the channel is closed or a write fails.
 ///
 /// `queued` is the number of messages waiting in the channel, maintained together with
-/// the actor: the actor increments it for every message it enqueues.
+/// the driver: the driver increments it for every message it enqueues.
 ///
-/// Returns `Some(error)` if a write failed (the caller reports it to the actor as a
+/// Returns `Some(error)` if a write failed (the caller reports it to the driver as a
 /// `WriteFailed` event) or `None` once the queue is closed and written. The returned
 /// error is the classified error of the socket, like a read error; the message that
 /// could not be written is answered with [`Error::SendFailed`].
@@ -108,7 +108,7 @@ pub(crate) async fn run_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::testutil::{blocked_sink, broken_pipe, failing_sink, mock_sink, slow_sink};
+    use crate::net::testutil::{blocked_sink, broken_pipe, failing_sink, mock_sink, slow_sink};
 
     fn text(msg: &str) -> Message {
         Message::Text(msg.into())
@@ -119,12 +119,12 @@ mod tests {
         mpsc::unbounded_channel().1
     }
 
-    /// Queue counter as the actor maintains it: `n` messages were enqueued.
+    /// Queue counter as the driver maintains it: `n` messages were enqueued.
     fn queued(n: usize) -> Arc<AtomicUsize> {
         Arc::new(AtomicUsize::new(n))
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn fifo_order_is_preserved() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -160,7 +160,7 @@ mod tests {
         }
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_failure_fails_queued_messages_and_reports_error() {
         let (sink, sent) = mock_sink(1); // second write fails
         let (tx, rx) = mpsc::unbounded_channel();
@@ -192,7 +192,7 @@ mod tests {
 
     /// The connection ends with the error of the socket, classified like a read
     /// error. `SendFailed` is the answer to the one message that could not be sent.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_failure_is_reported_with_the_error_of_the_socket() {
         let (sink, _sent) = failing_sink(0, broken_pipe);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -216,7 +216,7 @@ mod tests {
         assert!(matches!(done_rx.await.unwrap(), Err(Error::SendFailed(_))));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn pings_are_written_before_queued_messages() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -241,7 +241,7 @@ mod tests {
 
     /// The writer ends with the queue of the application: a ping that is still
     /// waiting then is of no use anymore.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn writer_ends_although_the_ping_channel_is_open() {
         let (sink, sent) = mock_sink(usize::MAX);
         let (tx, rx) = mpsc::unbounded_channel::<WriteItem>();
@@ -252,7 +252,7 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty());
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_timeout_ends_a_writer_whose_socket_takes_no_data() {
         tokio::time::pause();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -291,7 +291,7 @@ mod tests {
     }
 
     /// The limit is for one message, not for the queue.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_timeout_does_not_end_a_slow_but_working_writer() {
         tokio::time::pause();
         let (sink, sent) = slow_sink(Duration::from_millis(800));
@@ -314,7 +314,7 @@ mod tests {
     }
 
     /// A ping that cannot be written is a stalled connection like any other.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn write_timeout_applies_to_a_ping() {
         tokio::time::pause();
         let (_tx, rx) = mpsc::unbounded_channel::<WriteItem>();
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(error, Some(Error::WriteTimeout));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn queue_is_drained_after_sender_is_dropped() {
         // Graceful disconnect: Close frame is enqueued, then the sender is dropped.
         let (sink, sent) = mock_sink(usize::MAX);

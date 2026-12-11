@@ -1,16 +1,16 @@
-//! Read side of the connection task, see [`crate::actor::connection`].
+//! Read side of the connection task, see [`crate::net::connection`].
 //!
 //! The reader owns the `Stream` half of the connection and forwards each received
 //! frame. Forwarding is awaited: a consumer that is not ready slows down reading.
 
 use crate::Error;
-use crate::actor::transport::{BoxStream, frame_from_message};
 use crate::core::event::Frame;
+use crate::net::transport::{BoxStream, frame_from_message};
 use futures::StreamExt;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 
-/// Output of the reader, forwarded to the actor.
+/// Output of the reader, forwarded to the driver.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ReaderEvent {
     /// A frame was received.
@@ -81,7 +81,7 @@ mod tests {
         events
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn forwards_frames_and_reports_clean_end() {
         let events = collect(vec![
             Ok(Message::Text("hello".into())),
@@ -108,7 +108,7 @@ mod tests {
     /// The server dropped the TCP connection without a close frame: its process
     /// ended, or the device restarted. That is the end of the stream, not an error
     /// of this client and not a protocol violation.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn connection_dropped_by_the_server_is_a_clean_end() {
         let events = collect(vec![
             Ok(Message::Text("ok".into())),
@@ -129,7 +129,7 @@ mod tests {
 
     /// TLS backends report a connection that ended without the TLS close alert in
     /// their own ways.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn tls_connection_dropped_by_the_server_is_a_clean_end() {
         use std::io::{Error as IoError, ErrorKind};
 
@@ -146,7 +146,7 @@ mod tests {
     }
 
     /// A reset connection is a network error, reported with its kind.
-    #[actix_rt::test]
+    #[tokio::test]
     async fn reset_connection_stays_an_error() {
         let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
 
@@ -161,7 +161,7 @@ mod tests {
         ));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn other_protocol_errors_stay_errors() {
         let events = collect(vec![Err(WsError::Protocol(
             ProtocolError::MaskedFrameFromServer,
@@ -174,7 +174,7 @@ mod tests {
         ));
     }
 
-    #[actix_rt::test]
+    #[tokio::test]
     async fn read_error_ends_the_stream_with_error() {
         let events = collect(vec![
             Ok(Message::Text("ok".into())),
