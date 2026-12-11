@@ -160,6 +160,11 @@ where
             // until its consumer caught up.
             let backlog = self.outbox.as_ref().is_some_and(Outbox::flush);
             tokio::select! {
+                // In this order. Requests come first: a request made before something
+                // happened is executed before it, so that two `connect` requests made
+                // together join the same attempt, whatever its result. A received
+                // frame comes before the keep-alive tick it answers.
+                biased;
                 command = self.commands.recv() => match command {
                     Some(Command::Stop(reply)) => {
                         debug!("[{}] Stop requested", self.id);
